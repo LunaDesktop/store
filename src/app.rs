@@ -4,22 +4,26 @@
 //! a rysowanie/obsługa wejścia w [`crate::ui`]. Dzięki temu filtrowanie,
 //! scalanie stanu instalacji i akcje da się testować bez okna.
 
+use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use libluna_core::{Point, ThemeSettings};
-use libluna_i18n::{set_locale, tr, tr_args};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run as run_app, AppConfig, Frame};
 use libluna_widgets::{
     AlertDialog, BottomSheet, Entry, EntryIcon, IconName, Menu, MenuEntry, NavEntry, NavList,
-    PasswordEntry, ScrollView, StatusIcon, StatusPage, Toast, ViewMode, WindowControl,
+    PasswordEntry, ScrollArea, StatusIcon, StatusPage, Toast, ViewMode, WindowControl,
 };
 
 use crate::backends::valid_package;
 use crate::cache;
 use crate::config::{Privilege, RepoConfig, StoreConfig};
-use crate::model::{package_key, BackendKind, Package, RawPackage};
+use crate::model::{compare_versions, package_key, BackendKind, Package, RawPackage};
+use crate::rollback::{self, Candidate};
 use crate::worker::{ActionKind, BulkAction, Job, JobResult, JobRunner};
 
 /// Strona główna lub jedno źródło pakietów.
@@ -85,6 +89,11 @@ pub enum PendingAuth {
     UpdateAll,
     /// Instalacja/aktualizacja zaznaczonych pakietów jednym hasłem.
     InstallMany(Vec<Package>),
+    /// Przywrócenie starszej wersji po podaniu hasła.
+    Rollback {
+        package: Box<Package>,
+        candidate: Candidate,
+    },
 }
 
 /// Modalne okno hasła administratora (gdy `pkexec` nie jest setuid).
@@ -96,7 +105,12 @@ pub struct AuthPrompt {
 
 impl AuthPrompt {
     pub fn new(pending: PendingAuth, error: Option<String>) -> Self {
-        let mut password = PasswordEntry::new(tr("Administrator password"));
+        let i18n = crate::i18n::new("en");
+        Self::with_i18n(pending, error, &i18n)
+    }
+
+    pub fn with_i18n(pending: PendingAuth, error: Option<String>, i18n: &LunaI18n) -> Self {
+        let mut password = PasswordEntry::new(i18n.tr("Administrator password").to_owned());
         password.set_focused(true);
         Self {
             pending,
@@ -104,6 +118,13 @@ impl AuthPrompt {
             error,
         }
     }
+}
+
+/// Modalne okno potwierdzenia rollbacku.
+pub struct RollbackPrompt {
+    pub package: Package,
+    pub candidate: Candidate,
+    pub dialog: AlertDialog,
 }
 
 /// Zmiany, które trzeba zastosować do `Frame` po obsłudze zdarzeń.
@@ -117,6 +138,8 @@ pub struct Pending {
 
 /// Stan aplikacji.
 pub struct App {
+    /// Instancja tłumaczeń należąca do aplikacji (nie do biblioteki).
+    i18n: Rc<RefCell<LunaI18n>>,
     pub config: StoreConfig,
     pub repos: Vec<RepoState>,
     pub page: Page,
@@ -136,7 +159,7 @@ pub struct App {
     pub select_mode: bool,
     /// Klucze zaznaczonych pakietów (`Package::key`).
     pub selection: HashSet<String>,
-    pub scroll: ScrollView,
+    pub scroll: ScrollArea,
     pub packages: Vec<Package>,
     pub view: Vec<usize>,
     pub data_version: u64,
@@ -157,6 +180,10 @@ pub struct App {
     pub config_info: Option<AlertDialog>,
     /// Potwierdzenie „Aktualizuj wszystko” (z informacją o haśle).
     pub confirm_update_all: Option<AlertDialog>,
+    /// Potwierdzenie przywrócenia starszej wersji.
+    pub rollback: Option<RollbackPrompt>,
+    /// Ogólne okno informacyjne (np. uprawnienia Flatpaka).
+    pub info: Option<AlertDialog>,
     /// Modalne okno hasła administratora (fallback bez sprawnego pkexec).
     pub auth: Option<AuthPrompt>,
     /// Ostatnia operacja oczekująca na hasło (do ponownego pytania).
@@ -215,6 +242,11 @@ impl App {
     }
 
     pub fn from_config(config: StoreConfig) -> Self {
+        Self::with_i18n(config, Rc::new(RefCell::new(crate::i18n::new("en"))))
+    }
+
+    /// Aplikacja z własną instancją tłumaczeń — język wybiera aplikacja.
+    pub fn with_i18n(config: StoreConfig, i18n: Rc<RefCell<LunaI18n>>) -> Self {
         let mut repos = Vec::new();
         let mut raw = HashMap::new();
         for cfg in config.active_repos() {
@@ -237,23 +269,28 @@ impl App {
         }
 
         let privilege = config.privilege;
+        let search_placeholder = i18n.borrow().tr("Search apps…").to_owned();
+        let title = i18n.borrow().tr("Store").to_owned();
+        let menu = Menu::new(menu_entries(&i18n.borrow()));
+        let runner = JobRunner::with_i18n(privilege, &i18n.borrow());
         let mut app = Self {
+            i18n,
             config,
             repos,
             page: Page::Featured,
             nav: NavList::default(),
             nav_pages: Vec::new(),
             sidebar_visible: true,
-            menu: Menu::new(menu_entries()),
+            menu,
             menu_open: false,
             view_mode: ViewMode::Grid,
-            search: Entry::new(tr("Search apps…"))
+            search: Entry::new(search_placeholder)
                 .leading(EntryIcon::Search)
                 .clearable(true),
             search_active: false,
             select_mode: false,
             selection: HashSet::new(),
-            scroll: ScrollView::new(),
+            scroll: ScrollArea::new(),
             packages: Vec::new(),
             view: Vec::new(),
             data_version: 0,
@@ -268,6 +305,8 @@ impl App {
             about: None,
             config_info: None,
             confirm_update_all: None,
+            rollback: None,
+            info: None,
             auth: None,
             last_auth: None,
             op_history: Vec::new(),
@@ -298,7 +337,7 @@ impl App {
             hover_update_all: false,
             clipboard_text: None,
             paste_requested: false,
-            title: tr("Store"),
+            title,
             started: false,
             history: vec![Page::Featured],
             history_pos: 0,
@@ -307,7 +346,7 @@ impl App {
             updates: HashMap::new(),
             descriptions: HashMap::new(),
             index: HashMap::new(),
-            runner: JobRunner::new(privilege),
+            runner,
         };
         let sources: Vec<String> = app.repos.iter().map(|repo| repo.cfg.id.clone()).collect();
         for source in sources {
@@ -316,6 +355,30 @@ impl App {
         app.rebuild_nav();
         app.sync_view();
         app
+    }
+
+    /// Tłumaczy klucz w instancji i18n tej aplikacji.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
+    }
+
+    /// Instancja tłumaczeń należąca do aplikacji.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Kod języka wybranego w instancji aplikacji.
+    pub fn language_code(&self) -> String {
+        self.i18n.borrow().language_code().to_owned()
+    }
+
+    fn auth_prompt(&self, pending: PendingAuth, error: Option<String>) -> AuthPrompt {
+        AuthPrompt::with_i18n(pending, error, &self.i18n.borrow())
     }
 
     /// Uruchamia pierwsze zapytania (cache jest już na ekranie).
@@ -337,11 +400,11 @@ impl App {
 
     pub fn refresh_all(&mut self) {
         if self.working.is_some() {
-            self.show_toast(tr("Another operation is running"));
+            self.show_toast(self.tr("Another operation is running"));
             return;
         }
         if self.repos.is_empty() {
-            self.show_toast(tr("No package manager detected"));
+            self.show_toast(self.tr("No package manager detected"));
             return;
         }
         let repos: Vec<RepoConfig> = self.repos.iter().map(|repo| repo.cfg.clone()).collect();
@@ -359,23 +422,23 @@ impl App {
     /// menedżer pakietów idzie przez `pkexec`, więc polkit pokaże okno hasła.
     pub fn update_all(&mut self) {
         if self.working.is_some() {
-            self.show_toast(tr("Another operation is running"));
+            self.show_toast(self.tr("Another operation is running"));
             return;
         }
         let count = self.update_count();
         if count == 0 {
-            self.show_toast(tr("No updates"));
+            self.show_toast(self.tr("No updates"));
             return;
         }
-        let body = tr_args(
+        let body = self.tr_args(
             "{n} packages will be updated. Administrator authorization is required.",
             &[("n", &count.to_string())],
         );
         self.confirm_update_all = Some(
-            AlertDialog::new(tr("Update all"), body)
+            AlertDialog::new(self.tr("Update all"), body)
                 .width(560.0)
-                .button(tr("Update all"))
-                .button(tr("Cancel")),
+                .button(self.tr("Update all"))
+                .button(self.tr("Cancel")),
         );
     }
 
@@ -399,7 +462,7 @@ impl App {
             .map(|repo| repo.cfg.clone())
             .collect();
         if repos.is_empty() {
-            self.show_toast(tr("No updates"));
+            self.show_toast(self.tr("No updates"));
             return;
         }
         if self.config.privilege != Privilege::None
@@ -407,23 +470,24 @@ impl App {
         {
             if password.is_none() {
                 if !crate::admin::available(self.config.privilege) {
-                    self.show_toast(tr("Administrator authorization is unavailable"));
+                    self.show_toast(self.tr("Administrator authorization is unavailable"));
                     return;
                 }
-                self.auth = Some(AuthPrompt::new(PendingAuth::UpdateAll, None));
+                let prompt = self.auth_prompt(PendingAuth::UpdateAll, None);
+                self.auth = Some(prompt);
                 return;
             }
         } else if self.config.privilege != Privilege::None && password.is_none() {
-            self.show_toast(tr("Authorization requested — check the system dialog"));
+            self.show_toast(self.tr("Authorization requested — check the system dialog"));
         }
-        self.working = Some(tr("Updating all sources…"));
+        self.working = Some(self.tr("Updating all sources…"));
         self.op_started = Some(Instant::now());
         if password.is_some() {
             self.last_auth = Some(PendingAuth::UpdateAll);
         }
         self.close_details();
         self.search.set_focused(false);
-        crate::oplog::append(&format!("== {} ==", tr("Updating all sources…")));
+        crate::oplog::append(&format!("== {} ==", self.tr("Updating all sources…")));
         self.runner
             .spawn_with_password(Job::UpdateAll(repos), password);
         // Aktualizacja masowa działa w tle — od razu pokazujemy jej status.
@@ -432,11 +496,11 @@ impl App {
 
     pub fn start_action(&mut self, package: &Package, kind: ActionKind) {
         if self.working.is_some() {
-            self.show_toast(tr("Another operation is running"));
+            self.show_toast(self.tr("Another operation is running"));
             return;
         }
         if !valid_package(&package.id) {
-            self.show_toast(format!("{}: {}", tr("Failed"), package.id));
+            self.show_toast(format!("{}: {}", self.tr("Failed"), package.id));
             return;
         }
         let Some(repo) = self
@@ -445,26 +509,27 @@ impl App {
             .find(|repo| repo.cfg.id == package.source)
             .map(|repo| repo.cfg.clone())
         else {
-            self.show_toast(tr("Source is not available"));
+            self.show_toast(self.tr("Source is not available"));
             return;
         };
         if self.config.privilege != Privilege::None && needs_admin(&repo) {
             if crate::admin::needs_password_prompt(self.config.privilege) {
                 if !crate::admin::available(self.config.privilege) {
-                    self.show_toast(tr("Administrator authorization is unavailable"));
+                    self.show_toast(self.tr("Administrator authorization is unavailable"));
                     return;
                 }
                 self.close_details();
-                self.auth = Some(AuthPrompt::new(
+                let prompt = self.auth_prompt(
                     PendingAuth::Action {
                         package: Box::new(package.clone()),
                         kind,
                     },
                     None,
-                ));
+                );
+                self.auth = Some(prompt);
                 return;
             }
-            self.show_toast(tr("Authorization requested — check the system dialog"));
+            self.show_toast(self.tr("Authorization requested — check the system dialog"));
         }
         self.spawn_action(package, kind, None);
     }
@@ -476,8 +541,9 @@ impl App {
         };
         let password = prompt.password.text().to_owned();
         if password.is_empty() {
+            let error = self.tr("Enter your password");
             if let Some(prompt) = self.auth.as_mut() {
-                prompt.error = Some(tr("Enter your password"));
+                prompt.error = Some(error);
             }
             return;
         }
@@ -491,6 +557,9 @@ impl App {
             PendingAuth::UpdateAll => self.perform_update_all(Some(password)),
             PendingAuth::InstallMany(packages) => {
                 self.perform_install_many(packages, Some(password))
+            }
+            PendingAuth::Rollback { package, candidate } => {
+                self.perform_rollback(*package, candidate, Some(password))
             }
         }
     }
@@ -507,14 +576,15 @@ impl App {
             .find(|repo| repo.cfg.id == package.source)
             .map(|repo| repo.cfg.clone())
         else {
-            self.show_toast(tr("Source is not available"));
+            self.show_toast(self.tr("Source is not available"));
             return;
         };
         let label = match kind {
-            ActionKind::Install => tr("Installing…"),
-            ActionKind::Remove => tr("Removing…"),
-            ActionKind::Update => tr("Updating…"),
-            ActionKind::UpdateAll => tr("Updating all sources…"),
+            ActionKind::Install => self.tr("Installing…"),
+            ActionKind::Remove => self.tr("Removing…"),
+            ActionKind::Update => self.tr("Updating…"),
+            ActionKind::UpdateAll => self.tr("Updating all sources…"),
+            ActionKind::Rollback => self.tr("Restoring…"),
         };
         self.op_started = Some(Instant::now());
         crate::oplog::append(&format!("== {label}: {} ==", package.name));
@@ -617,25 +687,26 @@ impl App {
     /// jednym wątkiem (sekwencyjnie), więc menedżer nie blokuje własnej bazy.
     pub fn install_selected(&mut self) {
         if self.working.is_some() {
-            self.show_toast(tr("Another operation is running"));
+            self.show_toast(self.tr("Another operation is running"));
             return;
         }
         let packages = self.selection_actionable();
         if packages.is_empty() {
-            self.show_toast(tr("Select packages to install"));
+            self.show_toast(self.tr("Select packages to install"));
             return;
         }
         if self.config.privilege != Privilege::None {
             if crate::admin::needs_password_prompt(self.config.privilege) {
                 if !crate::admin::available(self.config.privilege) {
-                    self.show_toast(tr("Administrator authorization is unavailable"));
+                    self.show_toast(self.tr("Administrator authorization is unavailable"));
                     return;
                 }
                 self.close_details();
-                self.auth = Some(AuthPrompt::new(PendingAuth::InstallMany(packages), None));
+                let prompt = self.auth_prompt(PendingAuth::InstallMany(packages), None);
+                self.auth = Some(prompt);
                 return;
             }
-            self.show_toast(tr("Authorization requested — check the system dialog"));
+            self.show_toast(self.tr("Authorization requested — check the system dialog"));
         }
         self.perform_install_many(packages, None);
     }
@@ -670,10 +741,10 @@ impl App {
             });
         }
         if items.is_empty() {
-            self.show_toast(tr("Select packages to install"));
+            self.show_toast(self.tr("Select packages to install"));
             return;
         }
-        let label = tr("Installing selected packages…");
+        let label = self.tr("Installing selected packages…");
         self.op_started = Some(Instant::now());
         self.working = Some(label.clone());
         self.last_auth = password
@@ -702,7 +773,7 @@ impl App {
         self.search.set_focused(false);
         self.sheet.set_title(Some(name));
         // Opis + metadane + przyciski potrzebują więcej miejsca niż domyślny panel.
-        self.sheet.set_height(340.0);
+        self.sheet.set_height(372.0);
         self.sheet.set_open_animated(true);
         if needs_description
             && matches!(
@@ -757,7 +828,7 @@ impl App {
             self.search.set_text(query);
             self.search_active = true;
             self.dirty = true;
-            self.show_toast(tr("Package not found"));
+            self.show_toast(self.tr("Package not found"));
         }
         false
     }
@@ -843,6 +914,158 @@ impl App {
         }
     }
 
+    /// Przygotowuje rollback zaznaczonego pakietu do najnowszej starszej wersji.
+    pub fn rollback_selected(&mut self) {
+        if self.working.is_some() {
+            self.show_toast(self.tr("Another operation is running"));
+            return;
+        }
+        let Some(package) = self.selected_package().cloned() else {
+            self.show_toast(self.tr("Select a package"));
+            return;
+        };
+        if !package.is_installed() {
+            self.show_toast(self.tr("Only installed packages can be rolled back"));
+            return;
+        }
+        let Some(repo) = self.repo_for(&package.source) else {
+            self.show_toast(self.tr("Source is not available"));
+            return;
+        };
+        let installed = package.installed_version.clone().unwrap_or_default();
+        let candidates = match rollback::candidates(&repo, &package.id) {
+            Ok(list) => list,
+            Err(error) => {
+                self.show_toast(format!("{}: {error}", self.tr("Rollback")));
+                return;
+            }
+        };
+        let candidate = candidates.into_iter().find(|candidate| {
+            installed.is_empty()
+                || compare_versions(&candidate.version, &installed) == Ordering::Less
+        });
+        let Some(candidate) = candidate else {
+            self.show_toast(self.tr("No previous versions available"));
+            return;
+        };
+        let body = self.tr_args(
+            "{name} will be restored to version {version}.",
+            &[("name", &package.name), ("version", &candidate.version)],
+        );
+        self.rollback = Some(RollbackPrompt {
+            dialog: AlertDialog::new(self.tr("Restore previous version"), body)
+                .width(560.0)
+                .button(self.tr("Restore"))
+                .button(self.tr("Cancel")),
+            package,
+            candidate,
+        });
+    }
+
+    pub fn answer_rollback(&mut self, confirmed: bool) {
+        let Some(prompt) = self.rollback.take() else {
+            return;
+        };
+        if confirmed {
+            self.perform_rollback(prompt.package, prompt.candidate, None);
+        }
+    }
+
+    fn perform_rollback(
+        &mut self,
+        package: Package,
+        candidate: Candidate,
+        password: Option<String>,
+    ) {
+        let Some(repo) = self.repo_for(&package.source) else {
+            self.show_toast(self.tr("Source is not available"));
+            return;
+        };
+        let operation = match rollback::operation(&repo, &package.id, &candidate) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.show_toast(format!("{}: {error}", self.tr("Rollback")));
+                return;
+            }
+        };
+        if operation.privileged
+            && self.config.privilege != Privilege::None
+            && crate::admin::needs_password_prompt(self.config.privilege)
+            && password.is_none()
+        {
+            if !crate::admin::available(self.config.privilege) {
+                self.show_toast(self.tr("Administrator authorization is unavailable"));
+                return;
+            }
+            let prompt = self.auth_prompt(
+                PendingAuth::Rollback {
+                    package: Box::new(package),
+                    candidate,
+                },
+                None,
+            );
+            self.auth = Some(prompt);
+            return;
+        }
+        let label = format!("{} {}", self.tr("Restoring…"), package.name);
+        self.op_started = Some(Instant::now());
+        self.working = Some(label.clone());
+        self.last_auth = password.is_some().then(|| PendingAuth::Rollback {
+            package: Box::new(package.clone()),
+            candidate: candidate.clone(),
+        });
+        self.close_details();
+        self.search.set_focused(false);
+        crate::oplog::append(&format!("== {label} =="));
+        self.runner.spawn_with_password(
+            Job::Rollback {
+                repo,
+                id: package.id,
+                name: package.name,
+                operation,
+            },
+            password,
+        );
+    }
+
+    /// Pokazuje uprawnienia zainstalowanej aplikacji Flatpak.
+    pub fn show_flatpak_permissions(&mut self) {
+        let Some(package) = self.selected_package().cloned() else {
+            self.show_toast(self.tr("Select a package"));
+            return;
+        };
+        if package.backend != BackendKind::Flatpak {
+            self.show_toast(self.tr("Permissions are available for Flatpak apps"));
+            return;
+        }
+        let Some(repo) = self.repo_for(&package.source) else {
+            self.show_toast(self.tr("Source is not available"));
+            return;
+        };
+        match rollback::flatpak_permissions(&repo, &package.id) {
+            Ok(text) => {
+                let body = if text.trim().is_empty() {
+                    self.tr("No permissions declared.")
+                } else {
+                    text
+                };
+                self.info = Some(
+                    AlertDialog::new(self.tr("Flatpak permissions"), body)
+                        .width(600.0)
+                        .button(self.tr("Done")),
+                );
+            }
+            Err(error) => self.show_toast(format!("{}: {error}", self.tr("Failed"))),
+        }
+    }
+
+    fn repo_for(&self, source: &str) -> Option<RepoConfig> {
+        self.repos
+            .iter()
+            .find(|repo| repo.cfg.id == source)
+            .map(|repo| repo.cfg.clone())
+    }
+
     pub fn go_to(&mut self, page: Page) {
         self.navigate(page, true);
     }
@@ -864,7 +1087,7 @@ impl App {
         // Nowa strona czyści wyszukiwanie — pole nie zostaje z nieaktualnym filtrem.
         self.search.clear();
         self.search.set_focused(false);
-        self.scroll = ScrollView::new();
+        self.scroll = ScrollArea::new();
         self.dirty = true;
         self.select_nav();
         self.sync_view();
@@ -902,11 +1125,11 @@ impl App {
             ViewMode::Grid => ViewMode::List,
             ViewMode::List => ViewMode::Grid,
         };
-        self.scroll = ScrollView::new();
+        self.scroll = ScrollArea::new();
     }
 
     pub fn on_query_changed(&mut self) {
-        self.scroll = ScrollView::new();
+        self.scroll = ScrollArea::new();
         self.dirty = true;
         // Bez tego nowy filtr byłby widoczny dopiero po następnym wyniku
         // z wątku — a przy samym wpisywaniu żaden wynik nie nadchodzi.
@@ -1134,25 +1357,37 @@ impl App {
                     if outcome.success {
                         let message = match outcome.kind {
                             ActionKind::Install => {
-                                format!("{}: {}", tr("Installed"), outcome.name)
+                                format!("{}: {}", self.tr("Installed"), outcome.name)
                             }
                             ActionKind::Remove => {
-                                format!("{}: {}", tr("Removed"), outcome.name)
+                                format!("{}: {}", self.tr("Removed"), outcome.name)
                             }
                             ActionKind::Update => {
-                                format!("{}: {}", tr("Updated"), outcome.name)
+                                format!("{}: {}", self.tr("Updated"), outcome.name)
                             }
-                            ActionKind::UpdateAll => tr("All updates installed"),
+                            ActionKind::UpdateAll => self.tr("All updates installed"),
+                            ActionKind::Rollback => {
+                                format!("{}: {}", self.tr("Restored"), outcome.name)
+                            }
                         };
                         self.show_toast(message);
                         // Powiadomienie systemowe — użytkownik może kliknąć i wrócić
                         // do Sklepu (powłoka aktywuje istniejące okno).
                         match outcome.kind {
-                            ActionKind::Install => crate::notify::installed(&outcome.name),
-                            ActionKind::Remove => crate::notify::removed(&outcome.name),
-                            ActionKind::Update => crate::notify::updated(&outcome.name),
+                            ActionKind::Install => {
+                                crate::notify::installed(&self.i18n.borrow(), &outcome.name)
+                            }
+                            ActionKind::Remove => {
+                                crate::notify::removed(&self.i18n.borrow(), &outcome.name)
+                            }
+                            ActionKind::Update => {
+                                crate::notify::updated(&self.i18n.borrow(), &outcome.name)
+                            }
                             ActionKind::UpdateAll => {
-                                crate::notify::updates_installed(&outcome.name)
+                                crate::notify::updates_installed(&self.i18n.borrow(), &outcome.name)
+                            }
+                            ActionKind::Rollback => {
+                                crate::notify::updated(&self.i18n.borrow(), &outcome.name)
                             }
                         }
                         if outcome.kind == ActionKind::UpdateAll {
@@ -1173,18 +1408,21 @@ impl App {
                             || lower.contains("canceled");
                         if auth_error && self.last_auth.is_some() {
                             // Złe hasło: wracamy do formularza zamiast zamykać go z błędem.
-                            self.auth = Some(AuthPrompt::new(
-                                self.last_auth.clone().unwrap(),
-                                Some(tr("Incorrect password. Try again.")),
-                            ));
+                            let error = self.tr("Incorrect password. Try again.");
+                            let prompt =
+                                self.auth_prompt(self.last_auth.clone().unwrap(), Some(error));
+                            self.auth = Some(prompt);
                         } else if dismissed {
                             // Użytkownik zamknął okno polkit — to nie jest błąd,
                             // który powinien wisieć jako trwałe powiadomienie.
-                            self.show_toast(tr("Cancelled"));
+                            self.show_toast(self.tr("Cancelled"));
                         } else {
                             let first = detail.lines().next().unwrap_or("").trim().to_owned();
-                            self.show_toast(format!("{}: {}", tr("Failed"), first));
-                            crate::notify::failed(if first.is_empty() { &detail } else { &first });
+                            self.show_toast(format!("{}: {}", self.tr("Failed"), first));
+                            crate::notify::failed(
+                                &self.i18n.borrow(),
+                                if first.is_empty() { &detail } else { &first },
+                            );
                         }
                     }
                     self.op_history.push(OpRecord {
@@ -1238,27 +1476,30 @@ impl App {
                     if let Some(detail) = first_failure {
                         if auth_error && self.last_auth.is_some() {
                             // Cała seria czeka na poprawne hasło.
-                            self.auth = Some(AuthPrompt::new(
-                                self.last_auth.clone().unwrap(),
-                                Some(tr("Incorrect password. Try again.")),
-                            ));
+                            let error = self.tr("Incorrect password. Try again.");
+                            let prompt =
+                                self.auth_prompt(self.last_auth.clone().unwrap(), Some(error));
+                            self.auth = Some(prompt);
                         } else {
                             let first = detail.lines().next().unwrap_or("").trim().to_owned();
-                            self.show_toast(format!("{}: {}", tr("Failed"), first));
-                            crate::notify::failed(if first.is_empty() { &detail } else { &first });
+                            self.show_toast(format!("{}: {}", self.tr("Failed"), first));
+                            crate::notify::failed(
+                                &self.i18n.borrow(),
+                                if first.is_empty() { &detail } else { &first },
+                            );
                         }
                     } else {
                         let names = successes.join(", ");
                         let summary = if all_updates {
-                            tr("Updated")
+                            self.tr("Updated")
                         } else {
-                            tr("Installed")
+                            self.tr("Installed")
                         };
                         self.show_toast(format!("{summary}: {names}"));
                         if all_updates {
-                            crate::notify::updated(&names);
+                            crate::notify::updated(&self.i18n.borrow(), &names);
                         } else {
-                            crate::notify::installed(&names);
+                            crate::notify::installed(&self.i18n.borrow(), &names);
                         }
                         // Po udanej serii odblokowujemy listę i wychodzimy z trybu
                         // zaznaczania — można od razu wybrać kolejne pakiety.
@@ -1277,7 +1518,7 @@ impl App {
         // tego samego komunikatu przy każdym odświeżeniu.
         let updates = self.update_count();
         if updates > self.notified_updates {
-            crate::notify::updates_available(updates);
+            crate::notify::updates_available(&self.i18n.borrow(), updates);
         }
         if updates != self.notified_updates {
             cache::save_notified_updates(updates);
@@ -1357,12 +1598,12 @@ impl App {
         }
         if self.repos.is_empty() {
             return Some(
-                StatusPage::new(tr("No package manager detected"))
+                StatusPage::new(self.tr("No package manager detected"))
                     .icon(StatusIcon::Folder)
-                    .description(tr(
-                        "Install pacman, pag, apt, dnf, emerge or Flatpak, then refresh.",
-                    ))
-                    .action(tr("Refresh")),
+                    .description(
+                        self.tr("Install pacman, pag, apt, dnf, emerge or Flatpak, then refresh."),
+                    )
+                    .action(self.tr("Refresh")),
             );
         }
         if !self.view.is_empty() {
@@ -1370,42 +1611,42 @@ impl App {
         }
         if !self.loading.is_empty() || self.working.is_some() {
             return Some(
-                StatusPage::new(tr("Loading…"))
+                StatusPage::new(self.tr("Loading…"))
                     .icon(StatusIcon::Search)
-                    .description(tr("Loading packages from your repositories")),
+                    .description(self.tr("Loading packages from your repositories")),
             );
         }
         if !self.search.text().trim().is_empty() {
             return Some(
-                StatusPage::new(tr("No apps match the filter"))
+                StatusPage::new(self.tr("No apps match the filter"))
                     .icon(StatusIcon::Search)
-                    .description(tr("Try another phrase or clear the search."))
-                    .action(tr("Clear search")),
+                    .description(self.tr("Try another phrase or clear the search."))
+                    .action(self.tr("Clear search")),
             );
         }
         match self.page {
             Page::Updates => Some(
-                StatusPage::new(tr("Everything is up to date"))
+                StatusPage::new(self.tr("Everything is up to date"))
                     .icon(StatusIcon::File)
-                    .description(tr("No updates are available right now.")),
+                    .description(self.tr("No updates are available right now.")),
             ),
             Page::Installed => Some(
-                StatusPage::new(tr("No installed packages"))
+                StatusPage::new(self.tr("No installed packages"))
                     .icon(StatusIcon::Folder)
-                    .description(tr("Install something from the All apps page."))
-                    .action(tr("Show all apps")),
+                    .description(self.tr("Install something from the All apps page."))
+                    .action(self.tr("Show all apps")),
             ),
             Page::Featured => Some(
-                StatusPage::new(tr("No featured apps"))
+                StatusPage::new(self.tr("No featured apps"))
                     .icon(StatusIcon::Folder)
-                    .description(tr("Your sources did not return any applications."))
-                    .action(tr("Show all apps")),
+                    .description(self.tr("Your sources did not return any applications."))
+                    .action(self.tr("Show all apps")),
             ),
             _ => Some(
-                StatusPage::new(tr("No packages"))
+                StatusPage::new(self.tr("No packages"))
                     .icon(StatusIcon::Folder)
-                    .description(tr("Refresh the sources or check your connection."))
-                    .action(tr("Refresh")),
+                    .description(self.tr("Refresh the sources or check your connection."))
+                    .action(self.tr("Refresh")),
             ),
         }
     }
@@ -1420,8 +1661,10 @@ impl App {
             5 => self.go_to(Page::Updates),
             6 => self.toggle_select_mode(),
             7 => self.go_to(Page::Status),
-            9 => self.open_configuration(),
-            10 => self.show_about(),
+            9 => self.rollback_selected(),
+            10 => self.show_flatpak_permissions(),
+            12 => self.open_configuration(),
+            13 => self.show_about(),
             _ => {}
         }
     }
@@ -1431,10 +1674,14 @@ impl App {
         let mut body = format!(
             "Luna Store {}\n{}\n\n© 2026 Luna Project · GPL-3.0-or-later",
             env!("CARGO_PKG_VERSION"),
-            tr("Install and update software.")
+            self.tr("Install and update software.")
         );
         if let Some(path) = &self.config.path {
-            body.push_str(&format!("\n\n{}: {}", tr("Configuration"), path.display()));
+            body.push_str(&format!(
+                "\n\n{}: {}",
+                self.tr("Configuration"),
+                path.display()
+            ));
         }
         if !self.repos.is_empty() {
             let names = self
@@ -1443,28 +1690,28 @@ impl App {
                 .map(|repo| repo.cfg.name.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
-            body.push_str(&format!("\n{}: {names}", tr("Sources")));
+            body.push_str(&format!("\n{}: {names}", self.tr("Sources")));
         }
         self.about = Some(
-            AlertDialog::new(tr("About"), body)
+            AlertDialog::new(self.tr("About"), body)
                 .width(560.0)
-                .button(tr("Done")),
+                .button(self.tr("Done")),
         );
     }
 
     /// Okno „Konfiguracja repozytorium” — ścieżka, źródła i otwarcie pliku.
     pub fn open_configuration(&mut self) {
         let Some(path) = self.config.path.clone() else {
-            self.show_toast(tr("No configuration file"));
+            self.show_toast(self.tr("No configuration file"));
             return;
         };
         let mut lines = vec![path.display().to_string(), String::new()];
         if let Some(warning) = &self.config.warning {
-            lines.push(format!("{}: {warning}", tr("Configuration error")));
+            lines.push(format!("{}: {warning}", self.tr("Configuration error")));
             lines.push(String::new());
         }
         if self.repos.is_empty() {
-            lines.push(tr("No package manager detected"));
+            lines.push(self.tr("No package manager detected"));
         } else {
             for repo in &self.repos {
                 lines.push(format!(
@@ -1472,30 +1719,30 @@ impl App {
                     repo.cfg.name,
                     repo.cfg.backend,
                     if repo.cfg.is_active() {
-                        tr("Enabled")
+                        self.tr("Enabled")
                     } else {
-                        tr("Disabled")
+                        self.tr("Disabled")
                     }
                 ));
             }
         }
         self.config_info = Some(
-            AlertDialog::new(tr("Repository configuration"), lines.join("\n"))
+            AlertDialog::new(self.tr("Repository configuration"), lines.join("\n"))
                 .width(620.0)
-                .button(tr("Open file"))
-                .button(tr("Done")),
+                .button(self.tr("Open file"))
+                .button(self.tr("Done")),
         );
     }
 
     /// Otwiera plik konfiguracji w domyślnym edytorze (`xdg-open`).
     pub fn open_config_file(&mut self) {
         let Some(path) = self.config.path.clone() else {
-            self.show_toast(tr("No configuration file"));
+            self.show_toast(self.tr("No configuration file"));
             return;
         };
         match std::process::Command::new("xdg-open").arg(&path).spawn() {
-            Ok(_) => self.show_toast(format!("{}: {}", tr("Opened"), path.display())),
-            Err(_) => self.show_toast(tr("Could not open configuration")),
+            Ok(_) => self.show_toast(format!("{}: {}", self.tr("Opened"), path.display())),
+            Err(_) => self.show_toast(self.tr("Could not open configuration")),
         }
     }
 
@@ -1578,21 +1825,21 @@ impl App {
         let mut icons = Vec::new();
         let mut pages = Vec::new();
 
-        entries.push(NavEntry::Section(tr("Store")));
+        entries.push(NavEntry::Section(self.tr("Store")));
         icons.push(None);
         pages.push(None);
 
         let updates_label = if updates > 0 {
-            format!("{} ({updates})", tr("Updates"))
+            format!("{} ({updates})", self.tr("Updates"))
         } else {
-            tr("Updates")
+            self.tr("Updates")
         };
         for (label, icon, page) in [
-            (tr("Featured"), IconName::Star, Page::Featured),
-            (tr("All apps"), IconName::Store, Page::All),
-            (tr("Installed"), IconName::Check, Page::Installed),
+            (self.tr("Featured"), IconName::Star, Page::Featured),
+            (self.tr("All apps"), IconName::Store, Page::All),
+            (self.tr("Installed"), IconName::Check, Page::Installed),
             (updates_label, IconName::Clock, Page::Updates),
-            (tr("Status"), IconName::Info, Page::Status),
+            (self.tr("Status"), IconName::Info, Page::Status),
         ] {
             entries.push(NavEntry::Item(label));
             icons.push(Some(icon));
@@ -1600,7 +1847,7 @@ impl App {
         }
 
         if !self.repos.is_empty() {
-            entries.push(NavEntry::Section(tr("Sources")));
+            entries.push(NavEntry::Section(self.tr("Sources")));
             icons.push(None);
             pages.push(None);
             for repo in &self.repos {
@@ -1800,19 +2047,22 @@ impl Default for App {
 }
 
 /// Pozycje menu ☰. Kolejność musi być zgodna z [`App::menu_action`].
-fn menu_entries() -> Vec<MenuEntry> {
+fn menu_entries(i18n: &LunaI18n) -> Vec<MenuEntry> {
     vec![
-        MenuEntry::action(tr("Refresh")).shortcut("Ctrl+R"),
+        MenuEntry::action(i18n.tr("Refresh")).shortcut("Ctrl+R"),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Featured")),
-        MenuEntry::action(tr("All apps")),
-        MenuEntry::action(tr("Installed")),
-        MenuEntry::action(tr("Updates")),
-        MenuEntry::action(tr("Select packages")),
-        MenuEntry::action(tr("Status")),
+        MenuEntry::action(i18n.tr("Featured")),
+        MenuEntry::action(i18n.tr("All apps")),
+        MenuEntry::action(i18n.tr("Installed")),
+        MenuEntry::action(i18n.tr("Updates")),
+        MenuEntry::action(i18n.tr("Select packages")),
+        MenuEntry::action(i18n.tr("Status")),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Open repository configuration")),
-        MenuEntry::action(tr("About")),
+        MenuEntry::action(i18n.tr("Restore previous version")),
+        MenuEntry::action(i18n.tr("Flatpak permissions")),
+        MenuEntry::separator(),
+        MenuEntry::action(i18n.tr("Open repository configuration")),
+        MenuEntry::action(i18n.tr("About")),
     ]
 }
 
@@ -1874,22 +2124,30 @@ fn truncate(text: &str, max: usize) -> String {
 /// - `--package <id>` / `-p` — otwiera szczegóły pakietu (używane przez launcher
 ///   przy „Odinstaluj”); akceptuje też `--package=<id>`.
 /// - `--search <fraza>` / `-s` — wypełnia wyszukiwanie.
+/// - `--updates` — otwiera stronę „Aktualizacje”.
 fn apply_cli_args(app: &mut App) {
     let mut package: Option<String> = None;
     let mut search: Option<String> = None;
+    let mut updates = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--package" | "-p" => package = args.next(),
             "--search" | "-s" => search = args.next(),
+            "--updates" => updates = true,
             _ => {
                 if let Some(value) = arg.strip_prefix("--package=") {
                     package = Some(value.to_owned());
                 } else if let Some(value) = arg.strip_prefix("--search=") {
                     search = Some(value.to_owned());
+                } else if arg == "--page=updates" {
+                    updates = true;
                 }
             }
         }
+    }
+    if updates {
+        app.go_to(Page::Updates);
     }
     if let Some(query) = search {
         app.page = Page::All;
@@ -1904,21 +2162,20 @@ fn apply_cli_args(app: &mut App) {
 
 /// Uruchamia Luna Store.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
+    let title = i18n.borrow().tr("Store").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
     let settings = ThemeSettings::load();
-    let system_dark = std::env::var("LUNA_SYSTEM_DARK")
-        .map(|value| !value.is_empty() && value != "0")
-        .unwrap_or(false);
+    let system_dark = libluna_core::system_dark();
 
-    let mut app = App::new();
+    let mut app = App::with_i18n(StoreConfig::load(), i18n);
     app.start_initial_jobs();
     apply_cli_args(&mut app);
-    let mut ui_language = libluna_i18n::locale().language().to_owned();
-    let title = tr("Store");
+    let mut ui_language = app.language_code();
 
-    let config = AppConfig::new(title.clone())
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.luna.Store")
         .initial_size(1120, 760)
         .settings(settings)
@@ -1927,12 +2184,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .escape_to_exit(false);
 
     run_app(config, move |frame: &mut Frame| {
-        let language = libluna_i18n::locale().language().to_owned();
+        let language = app.language_code();
         if language != ui_language {
             ui_language = language;
-            app.title = tr("Store");
-            app.search.set_placeholder(tr("Search apps…"));
-            app.menu = Menu::new(menu_entries());
+            let title = app.tr("Store");
+            let placeholder = app.tr("Search apps…");
+            let i18n = Rc::clone(app.i18n());
+            let entries = menu_entries(&i18n.borrow());
+            app.runner.set_i18n(&i18n.borrow());
+            app.title = title;
+            app.search.set_placeholder(placeholder);
+            app.menu = Menu::new(entries);
             app.rebuild_nav();
             frame.set_title(app.title.clone());
         }
@@ -2211,11 +2473,11 @@ mod tests {
         let mut app = test_app();
         app.config.path = Some(std::path::PathBuf::from("/tmp/repositories.conf"));
 
-        app.menu_action(10);
+        app.menu_action(13);
         assert!(app.about.is_some());
         app.about = None;
 
-        app.menu_action(9);
+        app.menu_action(12);
         assert!(app.config_info.is_some());
         app.config_info = None;
 
@@ -2320,5 +2582,47 @@ mod tests {
         assert!(app.find_package("gimp").is_some());
         assert!(app.find_package("org.mozilla.firefox").is_some());
         assert!(app.find_package("nie-ma-takiego").is_none());
+    }
+
+    #[test]
+    fn rollback_prompt_can_be_cancelled() {
+        let mut app = test_app();
+        let package = app
+            .packages
+            .iter()
+            .find(|package| package.id == "gimp")
+            .cloned()
+            .unwrap();
+        app.rollback = Some(RollbackPrompt {
+            package,
+            candidate: Candidate {
+                version: "2.8".into(),
+                reference: "/cache/gimp-2.8-1-x86_64.pkg.tar.zst".into(),
+            },
+            dialog: AlertDialog::new("Rollback", "x")
+                .button("Restore")
+                .button("Cancel"),
+        });
+        assert!(app.rollback.is_some());
+        app.answer_rollback(false);
+        assert!(app.rollback.is_none());
+        assert!(app.working.is_none());
+        assert!(app.auth.is_none());
+    }
+
+    #[test]
+    fn rollback_is_only_offered_for_installed_packages() {
+        let mut app = test_app();
+        let key = app
+            .packages
+            .iter()
+            .find(|package| package.id == "firefox")
+            .map(|package| package.key())
+            .unwrap();
+        // Podgląd katalogu nie ma otwartego panelu szczegółów — ustawiamy ręcznie.
+        app.selected = Some(key);
+        app.rollback_selected();
+        assert!(app.rollback.is_none());
+        assert!(app.working.is_none());
     }
 }

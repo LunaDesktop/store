@@ -6,18 +6,16 @@
 //! „pkexec must be setuid root” i kodem 127. W takim wypadku Sklep prosi
 //! o hasło we własnym oknie i przekazuje je do `sudo -S` przez `stdin`.
 
-use std::path::Path;
+use crate::config::Privilege;
 
-use crate::config::{which, Privilege};
-
-/// Czy `pkexec` istnieje i jest setuid root (czyli realnie podniesie uprawnienia).
+/// Czy `pkexec` istnieje w zaufanym katalogu i jest setuid root.
 pub fn pkexec_usable() -> bool {
-    which("pkexec").is_some_and(|path| is_setuid_root(&path))
+    libluna_services::trusted::trusted_setuid_program("pkexec").is_some()
 }
 
-/// Czy `sudo` istnieje i jest setuid root.
+/// Czy `sudo` istnieje w zaufanym katalogu i jest setuid root.
 pub fn sudo_usable() -> bool {
-    which("sudo").is_some_and(|path| is_setuid_root(&path))
+    libluna_services::trusted::trusted_setuid_program("sudo").is_some()
 }
 
 /// Czy operacja będzie wymagać **okna hasła w aplikacji** (bo nie ma sprawnego pkexec).
@@ -39,19 +37,6 @@ pub fn available(privilege: Privilege) -> bool {
         Privilege::Sudo => sudo_usable(),
         Privilege::Auto => pkexec_usable() || sudo_usable(),
     }
-}
-
-#[cfg(unix)]
-fn is_setuid_root(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
-        .map(|meta| meta.mode() & 0o4000 != 0 && meta.uid() == 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_setuid_root(_path: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

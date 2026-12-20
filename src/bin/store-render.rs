@@ -6,10 +6,11 @@
 //! Dane pochodzą z aktywnych źródeł (tak jak w działającej aplikacji), ale
 //! pobierane są synchronicznie — to narzędzie deweloperskie, nie ścieżka UI.
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::rc::Rc;
 
 use libluna_core::{Accent, Size, ThemePreference};
-use libluna_i18n::{set_locale, Locale};
 use libluna_render::{Scene, SoftwareRenderer, TextEngine};
 use libluna_widgets::ViewMode;
 use luna_store::app::{App, Page};
@@ -97,8 +98,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    set_locale(Locale::new(&lang));
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(luna_store::i18n::new(lang.as_str())));
+    i18n.borrow_mut().reload_catalogs();
 
     let preference = if dark {
         ThemePreference::Dark
@@ -107,7 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let theme = preference.resolve(false, Accent::Blue);
 
-    let mut app = App::from_config(StoreConfig::default());
+    let mut app = App::with_i18n(StoreConfig::default(), i18n);
     let repos = app
         .repos
         .iter()

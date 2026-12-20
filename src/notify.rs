@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use libluna_i18n::{tr, tr_args};
+use libluna_i18n::LunaI18n;
 use zbus::zvariant::Value;
 
 /// Nazwa wyświetlana nadawcy w toaście.
@@ -23,20 +23,37 @@ const ICON: &str = "system-software-install";
 const BODY_LIMIT: usize = 240;
 
 /// Wysyła powiadomienie bez blokowania UI.
-fn send(summary: String, body: String, timeout_ms: i32, critical: bool) {
+fn send(summary: String, body: String, open_label: String, timeout_ms: i32, critical: bool) {
     std::thread::spawn(move || {
-        if let Err(err) = send_blocking(&summary, &body, timeout_ms, critical) {
+        if let Err(err) = send_blocking(&summary, &body, &open_label, timeout_ms, critical) {
             eprintln!("luna-store: nie udało się wysłać powiadomienia: {err}");
         }
     });
 }
 
-fn send_blocking(summary: &str, body: &str, timeout_ms: i32, critical: bool) -> Result<(), String> {
+fn send_translated(
+    i18n: &LunaI18n,
+    summary_key: &str,
+    body: String,
+    timeout_ms: i32,
+    critical: bool,
+) {
+    let summary = i18n.tr(summary_key).to_owned();
+    let open_label = i18n.tr("Open Store").to_owned();
+    send(summary, body, open_label, timeout_ms, critical);
+}
+
+fn send_blocking(
+    summary: &str,
+    body: &str,
+    open_label: &str,
+    timeout_ms: i32,
+    critical: bool,
+) -> Result<(), String> {
     let connection =
         zbus::blocking::Connection::session().map_err(|err| format!("D-Bus: {err}"))?;
     // `default` sprawia, że kliknięcie treści (nie tylko przycisku) wywołuje akcję.
-    let open_label = tr("Open Store");
-    let actions: Vec<&str> = vec!["default", open_label.as_str()];
+    let actions: Vec<&str> = vec!["default", open_label];
     let urgency: u8 = if critical { 2 } else { 1 };
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from(DESKTOP_ENTRY));
@@ -80,47 +97,43 @@ fn shorten(text: &str) -> String {
 }
 
 /// Instalacja zakończona sukcesem.
-pub fn installed(package: &str) {
-    send(tr("Installed"), shorten(package), 6000, false);
+pub fn installed(i18n: &LunaI18n, package: &str) {
+    send_translated(i18n, "Installed", shorten(package), 6000, false);
 }
 
 /// Usunięcie pakietu.
-pub fn removed(package: &str) {
-    send(tr("Removed"), shorten(package), 6000, false);
+pub fn removed(i18n: &LunaI18n, package: &str) {
+    send_translated(i18n, "Removed", shorten(package), 6000, false);
 }
 
 /// Aktualizacja jednego pakietu.
-pub fn updated(package: &str) {
-    send(tr("Updated"), shorten(package), 6000, false);
+pub fn updated(i18n: &LunaI18n, package: &str) {
+    send_translated(i18n, "Updated", shorten(package), 6000, false);
 }
 
 /// Zakończone „Aktualizuj wszystko”.
-pub fn updates_installed(names: &str) {
-    send(tr("All updates installed"), shorten(names), 8000, false);
+pub fn updates_installed(i18n: &LunaI18n, names: &str) {
+    send_translated(i18n, "All updates installed", shorten(names), 8000, false);
 }
 
 /// Operacja nie powiodła się — toast zostaje, dopóki użytkownik go nie zamknie.
-pub fn failed(detail: &str) {
+pub fn failed(i18n: &LunaI18n, detail: &str) {
     let body = shorten(detail);
-    send(
-        tr("Failed"),
-        if body.is_empty() {
-            tr("Operation failed")
-        } else {
-            body
-        },
-        0,
-        true,
-    );
+    let body = if body.is_empty() {
+        i18n.tr("Operation failed").to_owned()
+    } else {
+        body
+    };
+    send_translated(i18n, "Failed", body, 0, true);
 }
 
 /// System wykrył nowe aktualizacje (raz na wzrost ich liczby — patrz `App`).
-pub fn updates_available(count: usize) {
-    let body = tr_args(
+pub fn updates_available(i18n: &LunaI18n, count: usize) {
+    let body = i18n.tr_args(
         "{n} updates are ready to install.",
         &[("n", &count.to_string())],
     );
-    send(tr("Updates available"), body, 8000, false);
+    send_translated(i18n, "Updates available", body, 8000, false);
 }
 
 #[cfg(test)]
@@ -176,7 +189,7 @@ mod tests {
     #[test]
     #[ignore = "wymaga sesyjnej magistrali D-Bus"]
     fn send_reaches_the_notification_server() {
-        match send_blocking("Luna Store", "test", 1000, false) {
+        match send_blocking("Luna Store", "test", "Open Store", 1000, false) {
             Ok(()) => {}
             Err(err) => assert!(err.contains("D-Bus"), "oczekiwano błędu D-Bus, jest: {err}"),
         }

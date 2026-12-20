@@ -7,17 +7,18 @@ rust-version = "1.80"
 authors = ["Patryk Szkudlarek / libLuna contributors"]
 description = "Luna Store — sklep z oprogramowaniem, aplikacjami Flatpak i aktualizacjami (libLuna, bez GTK)."
 # Po utworzeniu osobnego repozytorium ustaw np.:
-# repository = "https://github.com/mijsys/luna-store"
+# repository = "https://github.com/LunaDesktop/luna-store"
 
 [workspace]
 resolver = "2"
 
 [dependencies]
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", version = "0.0.9" }
-libluna-i18n = { git = "https://github.com/LunaDesktop/libLuna.git", version = "0.0.9" }
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", version = "0.0.9" }
-libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", version = "0.0.9" }
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", version = "0.0.9" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.1.0" }
+libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.1.0" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.0.9" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.1.0" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.1.0" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.1.0" }
 serde_json = "1.0"
 # Powiadomienia systemowe (`org.freedesktop.Notifications`) — bez `notify-send`,
 # żeby działały również wtedy, gdy nie ma narzędzi XDG w `PATH`.
@@ -27,6 +28,7 @@ zbus = { version = "5.19", features = ["blocking-api"] }
 opt-level = 2
 
 [profile.dev]
+debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]

@@ -1,0 +1,70 @@
+/* Polkit rule for Luna Store (and PaganOS package manager)
+ *
+ * Allows active local users in administrative groups (wheel or sudo) to
+ * refresh package metadata only with the EXACT commands listed below.
+ *
+ * SECURITY: every pattern is anchored to the whole command line and forbids
+ * any additional arguments. This is intentional: options such as
+ * `apt-get update -o APT::Update::Pre-Invoke::=...`, `pacman --hookdir`,
+ * `dnf --setopt=...` or `emerge --config` can execute code as root and must
+ * never be authorized by a prefix match.
+ *
+ * If a new command/option is needed, add it here only after a security review
+ * and a regression test in a VM. Prefer a dedicated polkit action plus a small
+ * helper with a hard-coded argv over extending this rule.
+ */
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.policykit.exec") {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    var prog = action.lookup("program");
+    var cmd = action.lookup("command_line") || "";
+
+    if (!(subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    // pag (Pagan Linux Package Manager) — exact subcommand, no options.
+    if (prog === "/usr/bin/pag" || prog === "/bin/pag") {
+        if (/^(?:\/usr)?\/bin\/pag\s+(?:sync|update|download)\s*$/.test(cmd)) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    // APT (Debian / Ubuntu) — exactly `apt update` or `apt-get update`.
+    if (prog === "/usr/bin/apt-get" || prog === "/bin/apt-get" ||
+        prog === "/usr/bin/apt" || prog === "/bin/apt") {
+        if (/^(?:\/usr)?\/bin\/apt(?:-get)?\s+update\s*$/.test(cmd)) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    // Pacman (Arch Linux / derivatives) — exact sync/download option, no extras.
+    if (prog === "/usr/bin/pacman" || prog === "/bin/pacman") {
+        if (/^(?:\/usr)?\/bin\/pacman\s+-(?:Sy|Syy|Sw|Syuw|Syw)\s*$/.test(cmd)) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    // DNF (Fedora / RHEL) — exact metadata/download subcommand, no options.
+    if (prog === "/usr/bin/dnf" || prog === "/bin/dnf") {
+        if (/^(?:\/usr)?\/bin\/dnf\s+(?:makecache|check-update|download)\s*$/.test(cmd)) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    // Emerge (Gentoo) — exactly `emerge --sync`.
+    if (prog === "/usr/bin/emerge" || prog === "/bin/emerge") {
+        if (/^(?:\/usr)?\/bin\/emerge\s+--sync\s*$/.test(cmd)) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    return polkit.Result.NOT_HANDLED;
+});

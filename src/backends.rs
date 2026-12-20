@@ -16,10 +16,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use libluna_i18n::LunaI18n;
 use serde_json::Value;
 
-use crate::config::{which, Privilege, RepoConfig};
+use crate::config::{Privilege, RepoConfig};
 use crate::model::{compare_versions, BackendKind, RawPackage};
+
+/// Klucz tłumaczenia błędu braku uprawnień w wątku roboczym.
+const AUTHORIZATION_REQUIRED_KEY: &str =
+    "Administrator authorization is required to change packages (install polkit/pkexec)";
 
 /// Ustawienia przekazywane do wątku roboczego.
 #[derive(Debug, Clone)]
@@ -27,14 +32,24 @@ pub struct WorkerSettings {
     pub privilege: Privilege,
     /// Hasło administratora podane w aplikacji (tylko dla `sudo -S`).
     pub password: Option<String>,
+    authorization_required: String,
 }
 
 impl WorkerSettings {
     pub fn new(privilege: Privilege) -> Self {
+        Self::with_i18n(privilege, &crate::i18n::new("en"))
+    }
+
+    pub fn with_i18n(privilege: Privilege, i18n: &LunaI18n) -> Self {
         Self {
             privilege,
             password: None,
+            authorization_required: i18n.tr(AUTHORIZATION_REQUIRED_KEY).to_owned(),
         }
+    }
+
+    pub fn set_i18n(&mut self, i18n: &LunaI18n) {
+        self.authorization_required = i18n.tr(AUTHORIZATION_REQUIRED_KEY).to_owned();
     }
 
     pub fn with_password(mut self, password: Option<String>) -> Self {
@@ -84,12 +99,15 @@ fn run_program(program: &str, args: &[String], password: Option<&str>) -> Result
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .env("DEBIAN_FRONTEND", "noninteractive")
-        .env("PAG_LANG", "en")
-        .stdin(if password.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .env("PAG_LANG", "en");
+    if is_privilege_wrapper(program) {
+        command.env("PATH", libluna_services::trusted::SAFE_PATH);
+    }
+    command.stdin(if password.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let output = if let Some(password) = password {
         let mut child = command.spawn().map_err(|err| format!("{program}: {err}"))?;
         if let Some(mut stdin) = child.stdin.take() {
@@ -231,7 +249,8 @@ pub fn execute_logged(
             file.try_clone()
                 .map_err(|err| format!("{}: {err}", log.display()))?,
         );
-        let mut child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .args(&args)
             .env("LC_ALL", "C")
             .env("LANG", "C")
@@ -243,9 +262,11 @@ pub fn execute_logged(
                 Stdio::null()
             })
             .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .map_err(|err| format!("{program}: {err}"))?;
+            .stderr(stderr);
+        if is_privilege_wrapper(&program) {
+            command.env("PATH", libluna_services::trusted::SAFE_PATH);
+        }
+        let mut child = command.spawn().map_err(|err| format!("{program}: {err}"))?;
         if let (Some(password), Some(mut stdin)) = (password, child.stdin.take()) {
             // Hasło idzie przez stdin, nigdy przez argv ani dziennik.
             let _ = writeln!(stdin, "{password}");
@@ -287,8 +308,38 @@ pub fn execute_logged(
 }
 
 /// Ścieżka narzędzia do podnoszenia uprawnień (PKEXEC/SUDO) niezależnie od PATH.
+///
+/// Wymagamy zaufanego pliku root-owned z bitem setuid — w przeciwnym razie
+/// podstawiony `pkexec`/`sudo` z katalogu użytkownika mógłby przechwycić hasło
+/// albo wykonać polecenie w imieniu użytkownika zamiast roota.
 fn privilege_program(name: &str) -> Option<String> {
-    which(name).map(|path| path.display().to_string())
+    libluna_services::trusted::trusted_setuid_program(name).map(|path| path.display().to_string())
+}
+
+/// Rozwiązuje program operacji uprzywilejowanej wyłącznie do zaufanej ścieżki.
+fn trusted_operation_program(program: &str) -> Result<String, String> {
+    let path = Path::new(program);
+    let trusted = if path.is_absolute() {
+        libluna_services::trusted::trusted_absolute_program(path)
+    } else {
+        libluna_services::trusted::trusted_program(program)
+    };
+    trusted
+        .map(|path| path.display().to_string())
+        .ok_or_else(|| {
+            format!(
+                "niezaufany program: {program} (oczekiwano root-owned w /usr/bin lub /usr/sbin)"
+            )
+        })
+}
+
+fn is_privilege_wrapper(program: &str) -> bool {
+    matches!(
+        Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("sudo" | "pkexec")
+    )
 }
 
 /// Jedno polecenie po opakowaniu w narzędzie podnoszenia uprawnień.
@@ -307,9 +358,14 @@ fn apply_privilege(settings: WorkerSettings, operation: &Operation) -> Result<Wr
             sudo_password: false,
         });
     }
-    let resolved = which(&operation.program)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| operation.program.clone());
+    // Przy realnym podnoszeniu uprawnień program musi być zaufany. Dla
+    // `Privilege::None` nie ma eskalacji, więc zachowujemy dotychczasowe
+    // zachowanie (np. testy bez zainstalowanego `pacman`).
+    let resolved = if settings.privilege == Privilege::None {
+        operation.program.clone()
+    } else {
+        trusted_operation_program(&operation.program)?
+    };
     let wrap = |program: String, prefix: &[&str], sudo_password: bool| Wrapped {
         program,
         args: prefix
@@ -322,7 +378,7 @@ fn apply_privilege(settings: WorkerSettings, operation: &Operation) -> Result<Wr
     };
     let sudo = |settings: &WorkerSettings| -> Result<Wrapped, String> {
         let Some(sudo) = privilege_program("sudo") else {
-            return Err(missing_authorization());
+            return Err(missing_authorization(settings));
         };
         if settings.password.is_some() {
             // `-S` czyta hasło ze stdin; `-k` czyści cache, więc każde działanie
@@ -332,7 +388,7 @@ fn apply_privilege(settings: WorkerSettings, operation: &Operation) -> Result<Wr
         } else if crate::admin::sudo_usable() {
             Ok(wrap(sudo, &["-n"], false))
         } else {
-            Err(missing_authorization())
+            Err(missing_authorization(settings))
         }
     };
     match settings.privilege {
@@ -343,7 +399,7 @@ fn apply_privilege(settings: WorkerSettings, operation: &Operation) -> Result<Wr
         }),
         Privilege::Pkexec => match privilege_program("pkexec") {
             Some(pkexec) => Ok(wrap(pkexec, &[], false)),
-            None => Err(missing_authorization()),
+            None => Err(missing_authorization(&settings)),
         },
         Privilege::Sudo => sudo(&settings),
         // Auto: pkexec (okno polkit), a gdy pkexec nie jest setuid root — sudo
@@ -361,10 +417,8 @@ fn apply_privilege(settings: WorkerSettings, operation: &Operation) -> Result<Wr
     }
 }
 
-fn missing_authorization() -> String {
-    libluna_i18n::tr(
-        "Administrator authorization is required to change packages (install polkit/pkexec)",
-    )
+fn missing_authorization(settings: &WorkerSettings) -> String {
+    settings.authorization_required.clone()
 }
 
 // ── Katalog ──────────────────────────────────────────────────────────────────
@@ -1118,7 +1172,9 @@ pub fn operations(
                     let install_scope = flatpak_install_scope(&scope, selected_remote.as_deref());
                     let mut command = vec![
                         "install".to_owned(),
-                        "--noninteractive".to_owned(),
+                        // Bez `--noninteractive`: ta flaga blokuje interaktywny polkit,
+                        // więc instalacja/aktualizacja systemowa kończyła się
+                        // „Flatpak system operation Deploy not allowed for user”.
                         "-y".to_owned(),
                     ];
                     command.extend(install_scope);
@@ -1135,11 +1191,7 @@ pub fn operations(
                     }]
                 }
                 OpKind::Remove => {
-                    let mut command = vec![
-                        "uninstall".to_owned(),
-                        "--noninteractive".to_owned(),
-                        "-y".to_owned(),
-                    ];
+                    let mut command = vec!["uninstall".to_owned(), "-y".to_owned()];
                     command.extend(scope);
                     command.push(id.to_owned());
                     vec![Operation {
@@ -1149,11 +1201,7 @@ pub fn operations(
                     }]
                 }
                 OpKind::Update => {
-                    let mut command = vec![
-                        "update".to_owned(),
-                        "--noninteractive".to_owned(),
-                        "-y".to_owned(),
-                    ];
+                    let mut command = vec!["update".to_owned(), "-y".to_owned()];
                     command.extend(scope);
                     command.push(id.to_owned());
                     vec![Operation {
@@ -1163,11 +1211,7 @@ pub fn operations(
                     }]
                 }
                 OpKind::UpdateAll => {
-                    let mut command = vec![
-                        "update".to_owned(),
-                        "--noninteractive".to_owned(),
-                        "-y".to_owned(),
-                    ];
+                    let mut command = vec!["update".to_owned(), "-y".to_owned()];
                     command.extend(scope);
                     vec![Operation {
                         program: "flatpak".into(),
@@ -1938,6 +1982,31 @@ mod tests {
         .unwrap();
         assert!(!flatpak[0].privileged);
         assert!(flatpak[0].args.iter().any(|arg| arg == "flathub"));
+        // `--noninteractive` blokowało polkit dla instalacji systemowych.
+        assert!(!flatpak[0].args.iter().any(|arg| arg == "--noninteractive"));
+    }
+
+    #[test]
+    fn flatpak_operations_keep_polkit_interactive() {
+        // `--noninteractive` wyłącza interaktywną autoryzację polkit, przez co
+        // aktualizacja aplikacji systemowych (np. RapidRAW) kończyła się kodem 1.
+        for kind in [
+            OpKind::Install,
+            OpKind::Remove,
+            OpKind::Update,
+            OpKind::UpdateAll,
+        ] {
+            let ops = operations(
+                &repo(BackendKind::Flatpak),
+                kind,
+                "io.github.CyberTimon.RapidRAW",
+                Some("flathub"),
+            )
+            .unwrap();
+            assert_eq!(ops.len(), 1);
+            assert!(!ops[0].args.iter().any(|arg| arg == "--noninteractive"));
+            assert!(ops[0].args.iter().any(|arg| arg == "-y"));
+        }
     }
 
     #[test]
@@ -1984,9 +2053,11 @@ mod tests {
     }
 
     fn privileged_op() -> Operation {
+        // `true` jest root-owned w standardowym systemie, więc test nie zależy
+        // od zainstalowanego `pacman`/`apt`.
         Operation {
-            program: "pacman".into(),
-            args: vec!["-S".into(), "bash".into()],
+            program: "true".into(),
+            args: vec!["--test".into()],
             privileged: true,
         }
     }
@@ -1995,8 +2066,8 @@ mod tests {
     fn privilege_none_runs_command_directly() {
         let wrapped =
             apply_privilege(WorkerSettings::new(Privilege::None), &privileged_op()).unwrap();
-        assert_eq!(wrapped.program, "pacman");
-        assert_eq!(wrapped.args, vec!["-S", "bash"]);
+        assert_eq!(wrapped.program, "true");
+        assert_eq!(wrapped.args, vec!["--test"]);
         assert!(!wrapped.sudo_password);
     }
 
@@ -2006,8 +2077,8 @@ mod tests {
             apply_privilege(WorkerSettings::new(Privilege::Auto), &privileged_op()).unwrap();
         if crate::admin::pkexec_usable() {
             assert!(wrapped.program.ends_with("pkexec"), "{}", wrapped.program);
-            assert!(wrapped.args[0].ends_with("pacman"));
-            assert_eq!(&wrapped.args[1..], ["-S", "bash"]);
+            assert!(wrapped.args[0].ends_with("true"));
+            assert_eq!(&wrapped.args[1..], ["--test"]);
         } else {
             // Bez setuid pkexec Auto przechodzi na sudo (z hasłem z UI albo -n).
             assert!(wrapped.program.ends_with("sudo"), "{}", wrapped.program);
@@ -2016,20 +2087,19 @@ mod tests {
 
     #[test]
     fn sudo_runs_non_interactively_without_password() {
-        if which("sudo").is_none() {
-            return;
+        if crate::admin::sudo_usable() {
+            let wrapped =
+                apply_privilege(WorkerSettings::new(Privilege::Sudo), &privileged_op()).unwrap();
+            assert!(wrapped.program.ends_with("sudo"), "{}", wrapped.program);
+            assert_eq!(wrapped.args[0], "-n");
+            assert!(wrapped.args[1].ends_with("true"));
+            assert!(!wrapped.sudo_password);
         }
-        let wrapped =
-            apply_privilege(WorkerSettings::new(Privilege::Sudo), &privileged_op()).unwrap();
-        assert!(wrapped.program.ends_with("sudo"), "{}", wrapped.program);
-        assert_eq!(wrapped.args[0], "-n");
-        assert!(wrapped.args[1].ends_with("pacman"));
-        assert!(!wrapped.sudo_password);
     }
 
     #[test]
     fn sudo_with_password_reads_it_from_stdin() {
-        if which("sudo").is_none() {
+        if !crate::admin::sudo_usable() {
             return;
         }
         let settings = WorkerSettings::new(Privilege::Sudo).with_password(Some("tajne".into()));

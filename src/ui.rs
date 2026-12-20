@@ -11,11 +11,11 @@ use libluna_core::style::weight;
 use libluna_core::{
     ButtonState, Color, Event, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
 };
-use libluna_i18n::{tr, tr_args};
-use libluna_render::{Scene, TextEngine};
+use libluna_render::{TextLayout, Scene};
 use libluna_widgets::{
     clipboard_command, paint_icon, sidebar_icon, AlertDialog, Button, ButtonVariant, ControlsSide,
-    HeaderBar, IconName, PaintCtx, Spinner, TextClipboardCommand, ViewMode, WindowControl,
+    HeaderBar, IconName, PaintCtx, PreferencesGroup, ScrollDrag, Spinner, Surface,
+    TextClipboardCommand, ViewMode, WindowControl,
 };
 
 use crate::app::{source_icon, App, OpRecord, Page};
@@ -24,16 +24,15 @@ use crate::worker::ActionKind;
 
 const SIDEBAR_W: f64 = 236.0;
 const CONTENT_PAD: f64 = 28.0;
-const HEADER_BTN: f64 = 30.0;
-const HEADER_SEARCH_H: f64 = 30.0;
+const HEADER_BTN: f64 = 32.0;
+const HEADER_SEARCH_H: f64 = 32.0;
 const UPDATE_ALL_W: f64 = 132.0;
-const CARD_H: f64 = 132.0;
-const CARD_GAP: f64 = 14.0;
+const CARD_H: f64 = 152.0;
+const CARD_GAP: f64 = 16.0;
 const MIN_CARD_W: f64 = 260.0;
-const LIST_ROW_H: f64 = 66.0;
+const LIST_ROW_H: f64 = 72.0;
 const LIST_GAP: f64 = 8.0;
 const SCROLL_STEP: f64 = 64.0;
-const SCROLL_UNIT: f64 = 20.0;
 
 /// Geometria okna.
 #[derive(Debug, Clone, Copy)]
@@ -285,25 +284,48 @@ fn item_at(app: &App, lay: &Layout, point: Point) -> Option<usize> {
     (start..end).find(|index| item_rect(app, lay, *index, offset).contains(point))
 }
 
-fn card_action_rect(card: Rect, theme: &Theme, text: &TextEngine, label: &str) -> Rect {
+fn action_size(theme: &Theme, text: &dyn TextLayout, label: &str) -> (f64, f64) {
     let button = Button::new(label);
-    let width = button.width(text, theme).max(74.0);
+    let width = button.width(text, theme).max(78.0);
     let height = theme.metrics.button.height.min(36.0);
+    (width, height)
+}
+
+fn card_action_rect(card: Rect, theme: &Theme, text: &dyn TextLayout, label: &str) -> Rect {
+    let (width, height) = action_size(theme, text, label);
     Rect::from_xywh(
-        card.right() - 14.0 - width,
-        card.bottom() - 14.0 - height,
+        card.right() - 16.0 - width,
+        card.bottom() - 16.0 - height,
         width,
         height,
     )
 }
 
-fn card_label(package: &Package) -> String {
+fn list_action_rect(row: Rect, theme: &Theme, text: &dyn TextLayout, label: &str) -> Rect {
+    let (width, height) = action_size(theme, text, label);
+    Rect::from_xywh(
+        row.right() - 16.0 - width,
+        row.center().y - height / 2.0,
+        width,
+        height,
+    )
+}
+
+/// Przycisk akcji karty/wiersza — wspólny dla rysowania i trafień.
+fn item_action_rect(app: &App, card: Rect, theme: &Theme, text: &dyn TextLayout, label: &str) -> Rect {
+    match app.view_mode {
+        ViewMode::Grid => card_action_rect(card, theme, text, label),
+        ViewMode::List => list_action_rect(card, theme, text, label),
+    }
+}
+
+fn card_label(app: &App, package: &Package) -> String {
     if package.has_update() {
-        tr("Update")
+        app.tr("Update")
     } else if package.is_installed() {
-        tr("Details")
+        app.tr("Details")
     } else {
-        tr("Install")
+        app.tr("Install")
     }
 }
 
@@ -317,35 +339,35 @@ fn card_variant(package: &Package) -> ButtonVariant {
 
 fn page_title(app: &App) -> String {
     if !app.search.text().trim().is_empty() {
-        return tr("Search results");
+        return app.tr("Search results");
     }
     match &app.page {
-        Page::Featured => tr("Featured"),
-        Page::All => tr("All apps"),
-        Page::Installed => tr("Installed"),
-        Page::Updates => tr("Updates"),
-        Page::Status => tr("Status"),
+        Page::Featured => app.tr("Featured"),
+        Page::All => app.tr("All apps"),
+        Page::Installed => app.tr("Installed"),
+        Page::Updates => app.tr("Updates"),
+        Page::Status => app.tr("Status"),
         Page::Source(source) => app.repo_name(source).to_owned(),
     }
 }
 
 fn page_subtitle(app: &App) -> String {
     if !app.search.text().trim().is_empty() {
-        return format!("{} {}", app.view.len(), tr("packages"));
+        return format!("{} {}", app.view.len(), app.tr("packages"));
     }
     match &app.page {
-        Page::Featured => tr("Curated picks from your sources"),
-        Page::All => format!("{} {}", app.view.len(), tr("packages")),
-        Page::Installed => format!("{} {}", app.view.len(), tr("installed packages")),
+        Page::Featured => app.tr("Curated picks from your sources"),
+        Page::All => format!("{} {}", app.view.len(), app.tr("packages")),
+        Page::Installed => format!("{} {}", app.view.len(), app.tr("installed packages")),
         Page::Updates => {
             let count = app.update_count();
             if count == 0 {
-                tr("Everything is up to date")
+                app.tr("Everything is up to date")
             } else {
-                format!("{count} {}", tr("updates available"))
+                format!("{count} {}", app.tr("updates available"))
             }
         }
-        Page::Status => tr("Background updates and recent operations"),
+        Page::Status => app.tr("Background updates and recent operations"),
         Page::Source(source) => {
             let backend = app
                 .repos
@@ -377,7 +399,7 @@ fn page_icon(app: &App) -> libluna_widgets::IconName {
     }
 }
 
-pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &TextEngine) {
+pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn TextLayout) {
     let lay = layout(size, theme, app.sidebar_visible, app.select_mode);
     let mut ctx = PaintCtx::new(scene, theme, text);
     let colors = theme.colors;
@@ -387,7 +409,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &Tex
 
     // Sidebar + nawigacja.
     if app.sidebar_visible {
-        ctx.scene.fill_rect(lay.sidebar, colors.headerbar_bg);
+        ctx.scene.fill_rect(lay.sidebar, colors.sidebar_bg);
         ctx.scene.fill_rect(
             Rect::from_xywh(
                 lay.sidebar.right() - 1.0,
@@ -515,44 +537,49 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &Tex
         &mut ctx,
         libluna_widgets::IconName::Menu,
         lay.menu.deflate(Insets::splat(6.0)),
-        colors.text,
+        if app.menu_open {
+            colors.accent
+        } else {
+            colors.text
+        },
     );
 
-    // Tytuł strony.
-    let icon = Rect::from_xywh(lay.title.x(), lay.title.y() + 9.0, 22.0, 22.0);
-    paint_icon(&mut ctx, page_icon(app), icon, colors.accent);
+    // Tytuł strony — duża kafelkowa ikona + nagłówek w stylu libadwaita.
+    let icon_tile = Rect::from_xywh(lay.title.x(), lay.title.y() + 9.0, 34.0, 34.0);
+    paint_icon_tile(&mut ctx, icon_tile, page_icon(app), colors.accent);
     let updates = app.update_count();
     let title_space = if app.page == Page::Updates && updates > 0 {
-        lay.title.width() - UPDATE_ALL_W - 12.0
+        lay.title.width() - 46.0 - UPDATE_ALL_W - 12.0
     } else {
-        lay.title.width() - 32.0
+        lay.title.width() - 46.0
     };
     let title = page_title(app);
+    let title_size = theme.typography.title.size;
     let title = elide(
         &ctx,
         &title,
         title_space.max(40.0),
-        theme.typography.heading.size,
+        title_size,
         weight::BOLD,
     );
     ctx.label_left(
-        lay.title.x() + 32.0,
-        lay.title.y() + 20.0,
+        lay.title.x() + 46.0,
+        lay.title.y() + 18.0,
         &title,
-        theme.typography.heading.size,
+        title_size,
         weight::BOLD,
         colors.text,
     );
     let subtitle = elide(
         &ctx,
         &page_subtitle(app),
-        (lay.title.width() - 32.0).max(40.0),
+        (lay.title.width() - 46.0).max(40.0),
         caption.size,
         weight::NORMAL,
     );
     ctx.label_left(
-        lay.title.x() + 32.0,
-        lay.title.y() + 42.0,
+        lay.title.x() + 46.0,
+        lay.title.y() + 41.0,
         &subtitle,
         caption.size,
         weight::NORMAL,
@@ -561,7 +588,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &Tex
 
     // „Aktualizuj wszystko” tylko tam, gdzie ma sens.
     if app.page == Page::Updates && updates > 0 {
-        let mut button = Button::new(tr("Update all"))
+        let mut button = Button::new(app.tr("Update all"))
             .variant(ButtonVariant::Suggested)
             .enabled(app.working.is_none());
         button.set_hovered(app.hover_update_all);
@@ -599,31 +626,81 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &Tex
     if let Some(confirm) = &app.confirm_update_all {
         confirm.paint(&mut ctx, size);
     }
+    if let Some(rollback) = &app.rollback {
+        rollback.dialog.paint(&mut ctx, size);
+    }
+    if let Some(info) = &app.info {
+        info.paint(&mut ctx, size);
+    }
     if app.auth.is_some() {
         paint_auth(app, &mut ctx, size);
     }
 }
 
 fn paint_header_button(ctx: &mut PaintCtx, rect: Rect, hover: bool, active: bool) {
-    if hover || active {
+    let colors = ctx.theme.colors;
+    if active {
+        ctx.scene.fill_rounded_rect(
+            rect,
+            ctx.theme.radius.small,
+            colors.accent.scale_alpha(0.16),
+        );
+    } else if hover {
         ctx.scene
-            .fill_rounded_rect(rect, ctx.theme.radius.small, ctx.theme.colors.shade);
+            .fill_rounded_rect(rect, ctx.theme.radius.small, colors.shade);
     }
+}
+
+/// Kafelkowa ikona (delikatne tło w kolorze akcentu).
+fn paint_icon_tile(ctx: &mut PaintCtx, rect: Rect, icon: IconName, color: Color) {
+    let theme = *ctx.theme;
+    ctx.scene
+        .fill_rounded_rect(rect, theme.radius.medium, color.scale_alpha(0.14));
+    let inset = (rect.width() * 0.24).max(7.0);
+    paint_icon(ctx, icon, rect.deflate(Insets::splat(inset)), color);
+}
+
+/// Tło karty/wiersza: karta z delikatnym akcentem po najechaniu i wyraźniejszą ramką.
+fn paint_item_surface(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    radius: f64,
+    hovered: bool,
+    selected: bool,
+    theme: &Theme,
+) {
+    let colors = theme.colors;
+    ctx.scene.fill_rounded_rect(rect, radius, colors.card_bg);
+    if selected {
+        ctx.scene
+            .fill_rounded_rect(rect, radius, colors.accent.scale_alpha(0.08));
+    } else if hovered {
+        ctx.scene
+            .fill_rounded_rect(rect, radius, colors.accent.scale_alpha(0.04));
+    }
+    let (width, border) = if selected {
+        (2.0, colors.accent)
+    } else if hovered {
+        (1.0, colors.accent.scale_alpha(0.45))
+    } else {
+        (1.0, colors.border)
+    };
+    ctx.scene.stroke_rounded_rect(rect, radius, width, border);
 }
 
 /// Etykieta przycisku zbiorczego z liczbą pakietów do zrobienia.
 fn install_all_label(app: &App) -> String {
-    tr_args(
+    app.tr_args(
         "Install all ({n})",
         &[("n", &app.actionable_count().to_string())],
     )
 }
 
 /// Prostokąty przycisków paska zaznaczania (wspólne dla rysowania i trafień).
-fn selection_buttons(app: &App, bar: Rect, theme: &Theme, text: &TextEngine) -> (Rect, Rect) {
+fn selection_buttons(app: &App, bar: Rect, theme: &Theme, text: &dyn TextLayout) -> (Rect, Rect) {
     let height = theme.metrics.button.height;
     let install_label = install_all_label(app);
-    let clear_label = tr("Clear selection");
+    let clear_label = app.tr("Clear selection");
     let install_w = Button::new(&install_label).width(text, theme).max(150.0);
     let clear_w = Button::new(&clear_label).width(text, theme).max(110.0);
     let install = Rect::from_xywh(
@@ -656,14 +733,21 @@ fn paint_checkbox(ctx: &mut PaintCtx, rect: Rect, checked: bool) {
 /// Pasek na dole listy: liczba zaznaczonych i „Zainstaluj wszystkie”.
 fn paint_selection_bar(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
     let theme = *ctx.theme;
+    let colors = theme.colors;
     let bar = lay.selection;
     let body = theme.typography.body;
     ctx.scene
-        .fill_rounded_rect(bar, theme.radius.medium, theme.colors.card_bg);
+        .fill_rounded_rect(bar, theme.radius.large, colors.card_bg);
     ctx.scene
-        .stroke_rounded_rect(bar, theme.radius.medium, 1.0, theme.colors.border);
+        .fill_rounded_rect(bar, theme.radius.large, colors.accent.scale_alpha(0.10));
+    ctx.scene.stroke_rounded_rect(
+        bar,
+        theme.radius.large,
+        1.0,
+        colors.accent.scale_alpha(0.45),
+    );
     let count = app.selection.len();
-    let label = tr_args("{n} selected", &[("n", &count.to_string())]);
+    let label = app.tr_args("{n} selected", &[("n", &count.to_string())]);
     ctx.label_left(
         bar.x() + 16.0,
         bar.center().y,
@@ -678,7 +762,7 @@ fn paint_selection_bar(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         .enabled(app.working.is_none() && app.actionable_count() > 0);
     primary.set_hovered(app.hover_install_all);
     primary.paint(ctx, install);
-    let mut secondary = Button::new(tr("Clear selection")).enabled(!app.selection.is_empty());
+    let mut secondary = Button::new(app.tr("Clear selection")).enabled(!app.selection.is_empty());
     secondary.set_hovered(app.hover_clear_selection);
     secondary.paint(ctx, clear);
 }
@@ -690,7 +774,7 @@ fn menu_panel(
     lay: &Layout,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) -> Option<Rect> {
     if !app.menu_open {
         return None;
@@ -720,15 +804,15 @@ fn paint_status_line(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
     let (message, color) = if let Some(working) = &app.working {
         (working.clone(), theme.colors.text)
     } else if app.is_loading() {
-        (tr("Loading…"), theme.colors.dim_text)
+        (app.tr("Loading…"), theme.colors.dim_text)
     } else if let Some(warning) = &app.config.warning {
         (
-            format!("{}: {warning}", tr("Configuration error")),
+            format!("{}: {warning}", app.tr("Configuration error")),
             theme.colors.warning,
         )
     } else if let Some(error) = app.error_text() {
         (
-            format!("{}: {error}", tr("Source error")),
+            format!("{}: {error}", app.tr("Source error")),
             theme.colors.warning,
         )
     } else {
@@ -741,9 +825,9 @@ fn paint_status_line(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         (
             format!(
                 "{}: {} · {}: {}",
-                tr("Packages"),
+                app.tr("Packages"),
                 packages,
-                tr("Sources"),
+                app.tr("Sources"),
                 app.repos.len()
             ),
             theme.colors.dim_text,
@@ -775,40 +859,33 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
     if vp.height() <= 0.0 || vp.width() <= 0.0 {
         return;
     }
+    let header = PreferencesGroup::new("").header_height(&theme);
+    let gap = theme.metrics.group.gap;
+    let mut y = vp.y();
     ctx.scene.push_clip(vp);
 
-    // Karta bieżącej operacji.
-    let card = Rect::from_xywh(vp.x(), vp.y(), vp.width(), 86.0);
-    ctx.scene
-        .fill_rounded_rect(card, theme.radius.medium, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(card, theme.radius.medium, 1.0, colors.border);
-    ctx.label_left(
-        card.x() + 16.0,
-        card.y() + 22.0,
-        &tr("Background updates"),
-        body.size,
-        weight::BOLD,
-        colors.text,
-    );
-    let line_y = card.y() + 52.0;
+    // 1. Bieżąca operacja w tle.
+    let operation = PreferencesGroup::new(app.tr("Background updates"));
+    let card = Rect::from_xywh(vp.x(), y, vp.width(), header + 64.0);
+    let content = operation.paint(ctx, card);
+    let cy = content.center().y;
     if let Some(working) = &app.working {
         let mut spinner = Spinner::new();
         spinner.set_progress(app.spinner);
         spinner.paint(
             ctx,
-            Rect::from_xywh(card.x() + 16.0, line_y - 9.0, 18.0, 18.0),
+            Rect::from_xywh(content.x() + 18.0, cy - 9.0, 18.0, 18.0),
         );
         let label = elide(
             ctx,
             working,
-            card.width() - 150.0,
+            content.width() - 150.0,
             body.size,
             weight::MEDIUM,
         );
         ctx.label_left(
-            card.x() + 42.0,
-            line_y,
+            content.x() + 44.0,
+            cy,
             &label,
             body.size,
             weight::MEDIUM,
@@ -816,8 +893,8 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         );
         if let Some(started) = app.op_started {
             ctx.label_right(
-                card.right() - 16.0,
-                line_y,
+                content.right() - 16.0,
+                cy,
                 &format!("{} s", started.elapsed().as_secs()),
                 caption.size,
                 weight::NORMAL,
@@ -829,50 +906,74 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         spinner.set_progress(app.spinner);
         spinner.paint(
             ctx,
-            Rect::from_xywh(card.x() + 16.0, line_y - 9.0, 18.0, 18.0),
+            Rect::from_xywh(content.x() + 18.0, cy - 9.0, 18.0, 18.0),
         );
         ctx.label_left(
-            card.x() + 42.0,
-            line_y,
-            &tr("Operation running in background"),
+            content.x() + 44.0,
+            cy,
+            &app.tr("Operation running in background"),
             body.size,
             weight::MEDIUM,
             colors.text,
         );
         ctx.label_right(
-            card.right() - 16.0,
-            line_y,
+            content.right() - 16.0,
+            cy,
             &format!("pid {pid}"),
             caption.size,
             weight::NORMAL,
             colors.dim_text,
         );
     } else {
+        let icon_rect = Rect::from_xywh(content.x() + 16.0, cy - 11.0, 22.0, 22.0);
+        paint_icon(ctx, IconName::Check, icon_rect, colors.success);
         ctx.label_left(
-            card.x() + 16.0,
-            line_y,
-            &tr("No operation running"),
+            content.x() + 46.0,
+            cy,
+            &app.tr("No operation running"),
             body.size,
             weight::NORMAL,
             colors.dim_text,
         );
     }
+    y = card.bottom() + gap;
 
-    // Stan źródeł.
-    let mut y = card.bottom() + 18.0;
-    ctx.label_left(
+    // 2. Źródła — wiersze w karcie z ikonami.
+    let row_h = 44.0;
+    let shown_repos = app.repos.len().min(5).max(1);
+    let sources = PreferencesGroup::new(app.tr("Sources"));
+    let card = Rect::from_xywh(
         vp.x(),
         y,
-        &tr("Sources"),
-        caption.size,
-        weight::BOLD,
-        colors.dim_text,
+        vp.width(),
+        header + 8.0 + shown_repos as f64 * row_h,
     );
-    y += caption.line_height + 4.0;
-    for repo in &app.repos {
-        if y + body.line_height > vp.bottom() - 80.0 {
-            break;
+    let content = sources.paint(ctx, card);
+    if app.repos.is_empty() {
+        ctx.label_left(
+            content.x() + 16.0,
+            content.y() + 8.0 + row_h / 2.0,
+            &app.tr("No package manager detected"),
+            body.size,
+            weight::NORMAL,
+            colors.dim_text,
+        );
+    }
+    for (index, repo) in app.repos.iter().take(5).enumerate() {
+        let row = Rect::from_xywh(
+            content.x(),
+            content.y() + 8.0 + index as f64 * row_h,
+            content.width(),
+            row_h,
+        );
+        if index > 0 {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(row.x() + 52.0, row.y(), (row.width() - 64.0).max(0.0), 1.0),
+                colors.border,
+            );
         }
+        let tile = Rect::from_xywh(row.x() + 14.0, row.center().y - 15.0, 30.0, 30.0);
+        paint_icon_tile(ctx, tile, source_icon(repo.cfg.backend), colors.accent);
         let (detail, color) =
             if let Some(error) = repo.error.as_deref().or(repo.status_error.as_deref()) {
                 (error.to_owned(), colors.error)
@@ -880,140 +981,153 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
                 (warning.clone(), colors.warning)
             } else if repo.catalog_loaded {
                 (
-                    format!("{} {}", repo.catalog_count, tr("packages")),
+                    format!("{} {}", repo.catalog_count, app.tr("packages")),
                     colors.dim_text,
                 )
             } else {
-                (tr("Waiting for data…"), colors.dim_text)
+                (app.tr("Waiting for data…"), colors.dim_text)
             };
+        let detail_w = (row.width() * 0.45).clamp(60.0, (row.width() - 160.0).max(60.0));
+        let detail = elide(
+            ctx,
+            &detail,
+            detail_w.max(40.0),
+            caption.size,
+            weight::NORMAL,
+        );
+        ctx.label_right(
+            row.right() - 16.0,
+            row.center().y,
+            &detail,
+            caption.size,
+            weight::NORMAL,
+            color,
+        );
+        let name_w = (row.right() - 16.0 - detail_w - 10.0 - (row.x() + 52.0)).max(40.0);
+        let name = elide(ctx, &repo.cfg.name, name_w, body.size, weight::MEDIUM);
         ctx.label_left(
-            vp.x(),
-            y,
-            &repo.cfg.name,
+            row.x() + 52.0,
+            row.center().y,
+            &name,
             body.size,
             weight::MEDIUM,
             colors.text,
         );
-        let detail = elide(
-            ctx,
-            &detail,
-            (vp.width() * 0.55).max(60.0),
-            caption.size,
-            weight::NORMAL,
-        );
-        ctx.label_right(vp.right(), y, &detail, caption.size, weight::NORMAL, color);
-        y += body.line_height * 1.35;
     }
+    y = card.bottom() + gap;
 
-    // Ostatnie operacje.
-    y += 12.0;
-    ctx.label_left(
+    // 3. Ostatnie operacje.
+    let records: Vec<&OpRecord> = app.op_history.iter().rev().take(4).collect();
+    let op_row_h = 40.0;
+    let shown_ops = records.len().max(1);
+    let operations = PreferencesGroup::new(app.tr("Recent operations"));
+    let card = Rect::from_xywh(
         vp.x(),
         y,
-        &tr("Recent operations"),
-        caption.size,
-        weight::BOLD,
-        colors.dim_text,
+        vp.width(),
+        header + 8.0 + shown_ops as f64 * op_row_h,
     );
-    y += caption.line_height + 4.0;
-    if app.op_history.is_empty() {
+    let content = operations.paint(ctx, card);
+    if records.is_empty() {
         ctx.label_left(
-            vp.x(),
-            y,
-            &tr("No operations yet"),
+            content.x() + 16.0,
+            content.y() + 8.0 + op_row_h / 2.0,
+            &app.tr("No operations yet"),
             body.size,
             weight::NORMAL,
             colors.dim_text,
         );
-        y += body.line_height * 1.3;
-    } else {
-        for record in app.op_history.iter().rev().take(6) {
-            if y + body.line_height > vp.bottom() - 40.0 {
-                break;
-            }
-            let (icon, color) = if record.success {
-                (IconName::Check, colors.success)
-            } else {
-                (IconName::Close, colors.error)
-            };
-            paint_icon(
-                ctx,
-                icon,
-                Rect::from_xywh(vp.x(), y - 7.0, 14.0, 14.0),
-                color,
-            );
-            let line = operation_line(record);
-            let line = elide(
-                ctx,
-                &line,
-                (vp.width() - 130.0).max(40.0),
-                body.size,
-                weight::NORMAL,
-            );
-            ctx.label_left(
-                vp.x() + 22.0,
-                y,
-                &line,
-                body.size,
-                weight::NORMAL,
-                colors.text,
-            );
-            ctx.label_right(
-                vp.right(),
-                y,
-                &age_label(record.finished),
-                caption.size,
-                weight::NORMAL,
-                colors.dim_text,
-            );
-            y += body.line_height * 1.35;
-        }
     }
-
-    // Dziennik operacji (na żywo).
-    y += 12.0;
-    if y + caption.line_height * 2.0 < vp.bottom() {
+    for (index, record) in records.iter().enumerate() {
+        let row = Rect::from_xywh(
+            content.x(),
+            content.y() + 8.0 + index as f64 * op_row_h,
+            content.width(),
+            op_row_h,
+        );
+        if index > 0 {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(row.x() + 48.0, row.y(), (row.width() - 60.0).max(0.0), 1.0),
+                colors.border,
+            );
+        }
+        let (icon, color) = if record.success {
+            (IconName::Check, colors.success)
+        } else {
+            (IconName::Close, colors.error)
+        };
+        let badge = Rect::from_xywh(row.x() + 14.0, row.center().y - 13.0, 26.0, 26.0);
+        ctx.scene
+            .fill_rounded_rect(badge, theme.radius.pill, color.scale_alpha(0.14));
+        paint_icon(ctx, icon, badge.deflate(Insets::splat(6.0)), color);
+        let line = operation_line(app, record);
+        let line = elide(
+            ctx,
+            &line,
+            (row.width() - 150.0).max(40.0),
+            body.size,
+            weight::NORMAL,
+        );
         ctx.label_left(
-            vp.x(),
-            y,
-            &tr("Operation log"),
+            row.x() + 50.0,
+            row.center().y,
+            &line,
+            body.size,
+            weight::NORMAL,
+            colors.text,
+        );
+        ctx.label_right(
+            row.right() - 16.0,
+            row.center().y,
+            &age_label(record.finished),
             caption.size,
-            weight::BOLD,
+            weight::NORMAL,
             colors.dim_text,
         );
-        y += caption.line_height + 4.0;
-        let log_area = Rect::from_xywh(vp.x(), y, vp.width(), (vp.bottom() - y).max(0.0));
-        ctx.scene
-            .fill_rounded_rect(log_area, theme.radius.small, colors.shade);
-        if app.op_log.is_empty() {
-            ctx.label_left(
-                log_area.x() + 10.0,
-                log_area.y() + 16.0,
-                &tr("No log yet"),
-                caption.size,
-                weight::NORMAL,
-                colors.dim_text,
-            );
-        } else {
-            let line_h = caption.line_height;
-            let max_lines = ((log_area.height() - 12.0) / line_h).floor().max(1.0) as usize;
-            let start = app.op_log.len().saturating_sub(max_lines);
-            for (index, line) in app.op_log[start..].iter().enumerate() {
-                let text = elide(
-                    ctx,
-                    line,
-                    (log_area.width() - 20.0).max(40.0),
-                    caption.size,
-                    weight::NORMAL,
-                );
+    }
+    y = card.bottom() + gap;
+
+    // 4. Dziennik operacji (na żywo) — wypełnia pozostałe miejsce.
+    if y + header + 48.0 < vp.bottom() {
+        let log = PreferencesGroup::new(app.tr("Operation log"));
+        let card = Rect::from_xywh(vp.x(), y, vp.width(), (vp.bottom() - y).max(0.0));
+        let content = log.paint(ctx, card);
+        let log_area = content.deflate(Insets::symmetric(12.0, 10.0));
+        if log_area.height() > 20.0 && log_area.width() > 20.0 {
+            ctx.scene
+                .fill_rounded_rect(log_area, theme.radius.medium, colors.window_bg);
+            ctx.scene
+                .stroke_rounded_rect(log_area, theme.radius.medium, 1.0, colors.border);
+            if app.op_log.is_empty() {
                 ctx.label_left(
-                    log_area.x() + 10.0,
-                    log_area.y() + 10.0 + index as f64 * line_h + line_h / 2.0,
-                    &text,
+                    log_area.x() + 12.0,
+                    log_area.y() + 24.0,
+                    &app.tr("No log yet"),
                     caption.size,
                     weight::NORMAL,
                     colors.dim_text,
                 );
+            } else {
+                let line_h = caption.line_height;
+                let max_lines = ((log_area.height() - 16.0) / line_h).floor().max(1.0) as usize;
+                let start = app.op_log.len().saturating_sub(max_lines);
+                for (index, line) in app.op_log[start..].iter().enumerate() {
+                    let text = elide(
+                        ctx,
+                        line,
+                        (log_area.width() - 24.0).max(40.0),
+                        caption.size,
+                        weight::NORMAL,
+                    );
+                    ctx.label_left(
+                        log_area.x() + 12.0,
+                        log_area.y() + 12.0 + index as f64 * line_h + line_h / 2.0,
+                        &text,
+                        caption.size,
+                        weight::NORMAL,
+                        colors.dim_text,
+                    );
+                }
             }
         }
     }
@@ -1021,7 +1135,7 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
     ctx.scene.pop_clip();
 }
 
-fn operation_line(record: &OpRecord) -> String {
+fn operation_line(app: &App, record: &OpRecord) -> String {
     let detail = record
         .detail
         .as_deref()
@@ -1031,22 +1145,23 @@ fn operation_line(record: &OpRecord) -> String {
     match record.kind {
         ActionKind::UpdateAll => {
             if record.success {
-                tr("All updates installed")
+                app.tr("All updates installed")
             } else {
-                format!("{}: {detail}", tr("Failed"))
+                format!("{}: {detail}", app.tr("Failed"))
             }
         }
         kind => {
             let verb = match kind {
-                ActionKind::Install => tr("Installed"),
-                ActionKind::Remove => tr("Removed"),
-                ActionKind::Update => tr("Updated"),
+                ActionKind::Install => app.tr("Installed"),
+                ActionKind::Remove => app.tr("Removed"),
+                ActionKind::Update => app.tr("Updated"),
+                ActionKind::Rollback => app.tr("Restored"),
                 ActionKind::UpdateAll => unreachable!(),
             };
             if record.success {
                 format!("{verb}: {}", record.name)
             } else {
-                format!("{}: {} — {detail}", tr("Failed"), record.name)
+                format!("{}: {} — {detail}", app.tr("Failed"), record.name)
             }
         }
     }
@@ -1148,44 +1263,21 @@ fn paint_list_row(
     let caption = theme.typography.caption;
     let hovered = app.hover_card == Some(view_index);
     let selected = app.is_selected(package);
-    ctx.scene.fill_rounded_rect(
-        row,
-        theme.radius.medium,
-        if hovered {
-            colors.shade
-        } else {
-            colors.card_bg
-        },
-    );
-    ctx.scene.stroke_rounded_rect(
-        row,
-        theme.radius.medium,
-        if selected { 2.0 } else { 1.0 },
-        if selected {
-            colors.accent
-        } else {
-            colors.border
-        },
-    );
+    paint_item_surface(ctx, row, theme.radius.large, hovered, selected, &theme);
 
+    let text_x;
     if app.select_mode {
-        let check = Rect::from_xywh(row.x() + 18.0, row.center().y - 11.0, 22.0, 22.0);
+        let check = Rect::from_xywh(row.x() + 16.0, row.center().y - 11.0, 22.0, 22.0);
         paint_checkbox(ctx, check, selected);
+        text_x = row.x() + 52.0;
     } else {
-        let tile = Rect::from_xywh(row.x() + 12.0, row.center().y - 17.0, 34.0, 34.0);
-        ctx.scene
-            .fill_rounded_rect(tile, theme.radius.small, colors.accent.scale_alpha(0.16));
-        paint_icon(
-            ctx,
-            source_icon(package.backend),
-            tile.deflate(Insets::splat(8.0)),
-            colors.accent,
-        );
+        let tile = Rect::from_xywh(row.x() + 14.0, row.center().y - 20.0, 40.0, 40.0);
+        paint_icon_tile(ctx, tile, source_icon(package.backend), colors.accent);
+        text_x = row.x() + 68.0;
     }
 
-    let label = card_label(package);
-    let action = card_action_rect(row, &theme, ctx.text, &label);
-    let text_x = row.x() + 56.0;
+    let label = card_label(app, package);
+    let action = list_action_rect(row, &theme, ctx.text, &label);
     let text_right = (action.x() - 12.0).max(text_x + 40.0);
 
     let name = elide(
@@ -1197,7 +1289,7 @@ fn paint_list_row(
     );
     ctx.label_left(
         text_x,
-        row.y() + 22.0,
+        row.y() + 24.0,
         &name,
         body.size,
         weight::MEDIUM,
@@ -1216,7 +1308,7 @@ fn paint_list_row(
         );
         ctx.label_left(
             description_x,
-            row.y() + 22.0,
+            row.y() + 24.0,
             &description,
             caption.size,
             weight::NORMAL,
@@ -1224,31 +1316,39 @@ fn paint_list_row(
         );
     }
 
-    let state = package_state(package);
-    let meta = if package.is_installed() || package.version.is_empty() {
-        format!("{} · {state}", app.repo_name(&package.source))
-    } else {
-        format!(
-            "{} · {} · {state}",
-            app.repo_name(&package.source),
-            package.version
-        )
-    };
-    let meta = elide(
+    // Drugi wiersz: pigułka stanu + źródło i wersja.
+    let pill_color = package_state_color(package, &theme);
+    let pill_w = paint_state_pill(
         ctx,
-        &meta,
-        text_right - text_x,
-        caption.size,
-        weight::NORMAL,
-    );
-    ctx.label_left(
         text_x,
-        row.y() + 43.0,
-        &meta,
-        caption.size,
-        weight::NORMAL,
-        package_state_color(package, &theme),
+        row.y() + 49.0,
+        (text_right - text_x).max(0.0),
+        &state_badge(app, package),
+        pill_color,
     );
+    let meta = if package.version.is_empty() {
+        app.repo_name(&package.source).to_owned()
+    } else {
+        format!("{} · {}", app.repo_name(&package.source), package.version)
+    };
+    let meta_x = text_x + pill_w + 10.0;
+    if meta_x < text_right - 10.0 {
+        let meta = elide(
+            ctx,
+            &meta,
+            text_right - meta_x,
+            caption.size,
+            weight::NORMAL,
+        );
+        ctx.label_left(
+            meta_x,
+            row.y() + 49.0,
+            &meta,
+            caption.size,
+            weight::NORMAL,
+            colors.dim_text,
+        );
+    }
 
     let mut button = Button::new(label)
         .variant(card_variant(package))
@@ -1257,17 +1357,14 @@ fn paint_list_row(
     button.paint(ctx, action);
 }
 
-fn package_state(package: &Package) -> String {
-    if let Some(update) = &package.update_version {
-        format!(
-            "{} → {}",
-            package.installed_version.as_deref().unwrap_or(""),
-            update
-        )
-    } else if let Some(installed) = &package.installed_version {
-        format!("{} {installed}", tr("Installed"))
+/// Krótki opis stanu pakietu do pigułki („Dostępny”, „Zainstalowane”, „Aktualizacja”).
+fn state_badge(app: &App, package: &Package) -> String {
+    if package.has_update() {
+        app.tr("Update pending")
+    } else if package.is_installed() {
+        app.tr("Installed")
     } else {
-        tr("Available")
+        app.tr("Available")
     }
 }
 
@@ -1281,6 +1378,54 @@ fn package_state_color(package: &Package, theme: &Theme) -> Color {
     }
 }
 
+fn state_pill_width(ctx: &PaintCtx, label: &str) -> f64 {
+    let caption = ctx.theme.typography.caption;
+    let pad = 8.0;
+    let dot = 6.0;
+    let gap = 5.0;
+    pad * 2.0 + dot + gap + ctx.measure(label, caption.size, weight::MEDIUM)
+}
+
+/// Pigułka stanu (kropka + etykieta na delikatnym tle koloru stanu).
+fn paint_state_pill(
+    ctx: &mut PaintCtx,
+    x: f64,
+    cy: f64,
+    max_w: f64,
+    label: &str,
+    color: Color,
+) -> f64 {
+    let theme = *ctx.theme;
+    let caption = theme.typography.caption;
+    let height = 22.0;
+    let pad = 8.0;
+    let dot = 6.0;
+    let gap = 5.0;
+    let full = state_pill_width(ctx, label);
+    let width = full.min(max_w.max(0.0));
+    if width <= 0.0 {
+        return 0.0;
+    }
+    let rect = Rect::from_xywh(x, cy - height / 2.0, width, height);
+    ctx.scene
+        .fill_rounded_rect(rect, theme.radius.pill, color.scale_alpha(0.14));
+    let dot_x = rect.x() + pad;
+    if width >= pad * 2.0 + dot {
+        ctx.scene.fill_rounded_rect(
+            Rect::from_xywh(dot_x, cy - dot / 2.0, dot, dot),
+            dot / 2.0,
+            color,
+        );
+    }
+    let text_x = dot_x + dot + gap;
+    let avail = (rect.right() - pad - text_x).max(0.0);
+    if avail > 4.0 {
+        let label = elide(ctx, label, avail, caption.size, weight::MEDIUM);
+        ctx.label_left(text_x, cy, &label, caption.size, weight::MEDIUM, color);
+    }
+    width
+}
+
 fn paint_card(
     app: &App,
     ctx: &mut PaintCtx,
@@ -1290,50 +1435,25 @@ fn paint_card(
     theme: Theme,
 ) {
     let colors = theme.colors;
-    let body = theme.typography.body;
+    let heading = theme.typography.heading;
     let caption = theme.typography.caption;
     let hovered = app.hover_card == Some(view_index);
     let selected = app.is_selected(package);
-    ctx.scene.fill_rounded_rect(
-        card,
-        theme.radius.large,
-        if hovered {
-            colors.shade
-        } else {
-            colors.card_bg
-        },
-    );
-    ctx.scene.stroke_rounded_rect(
-        card,
-        theme.radius.large,
-        if selected { 2.0 } else { 1.0 },
-        if selected {
-            colors.accent
-        } else {
-            colors.border
-        },
-    );
+    paint_item_surface(ctx, card, theme.radius.large, hovered, selected, &theme);
 
-    // Ikona źródła.
-    let tile = Rect::from_xywh(card.x() + 14.0, card.y() + 14.0, 40.0, 40.0);
-    ctx.scene
-        .fill_rounded_rect(tile, theme.radius.small, colors.accent.scale_alpha(0.16));
-    paint_icon(
-        ctx,
-        source_icon(package.backend),
-        tile.deflate(libluna_core::Insets::symmetric(10.0, 10.0)),
-        colors.accent,
-    );
+    // Ikona źródła w miękkim kafelku.
+    let tile = Rect::from_xywh(card.x() + 16.0, card.y() + 16.0, 44.0, 44.0);
+    paint_icon_tile(ctx, tile, source_icon(package.backend), colors.accent);
 
-    let text_x = card.x() + 66.0;
+    let text_x = card.x() + 72.0;
     let text_w =
-        (card.right() - 14.0 - text_x - if app.select_mode { 28.0 } else { 0.0 }).max(40.0);
-    let name = elide(ctx, &package.name, text_w, body.size, weight::MEDIUM);
+        (card.right() - 16.0 - text_x - if app.select_mode { 26.0 } else { 0.0 }).max(40.0);
+    let name = elide(ctx, &package.name, text_w, heading.size, weight::MEDIUM);
     ctx.label_left(
         text_x,
         card.y() + 27.0,
         &name,
-        body.size,
+        heading.size,
         weight::MEDIUM,
         colors.text,
     );
@@ -1346,7 +1466,7 @@ fn paint_card(
     let meta = elide(ctx, &meta, text_w, caption.size, weight::NORMAL);
     ctx.label_left(
         text_x,
-        card.y() + 48.0,
+        card.y() + 49.0,
         &meta,
         caption.size,
         weight::NORMAL,
@@ -1354,54 +1474,48 @@ fn paint_card(
     );
 
     let description = if package.description.is_empty() {
-        tr("No description")
+        app.tr("No description")
     } else {
         package.description.clone()
     };
-    let description = elide(
-        ctx,
-        &description,
-        (card.width() - 28.0).max(40.0),
-        caption.size,
-        weight::NORMAL,
+    let desc_rect = Rect::from_xywh(
+        card.x() + 16.0,
+        card.y() + 68.0,
+        (card.width() - 32.0).max(40.0),
+        32.0,
     );
-    ctx.label_left(
-        card.x() + 14.0,
-        card.y() + 76.0,
+    ctx.paragraph(
+        desc_rect,
         &description,
         caption.size,
+        caption.line_height,
         weight::NORMAL,
         colors.dim_text,
+        2,
     );
 
-    // Stan: dostępny / zainstalowany / aktualizacja.
-    let state = package_state(package);
-    let state_color = package_state_color(package, &theme);
-    ctx.label_left(
-        card.x() + 14.0,
-        card.bottom() - 26.0,
-        &elide(
-            ctx,
-            &state,
-            (card.width() - 110.0).max(40.0),
-            caption.size,
-            weight::NORMAL,
-        ),
-        caption.size,
-        weight::NORMAL,
-        state_color,
+    // Dolny wiersz: pigułka stanu po lewej, akcja po prawej.
+    let label = card_label(app, package);
+    let action = card_action_rect(card, &theme, ctx.text, &label);
+    let pill_x = card.x() + 16.0;
+    let pill_max = (action.x() - 10.0 - pill_x).max(0.0);
+    paint_state_pill(
+        ctx,
+        pill_x,
+        action.center().y,
+        pill_max,
+        &state_badge(app, package),
+        package_state_color(package, &theme),
     );
 
-    let label = card_label(package);
-    let rect = card_action_rect(card, &theme, ctx.text, &label);
     let mut button = Button::new(label)
         .variant(card_variant(package))
         .enabled(app.working.is_none());
     button.set_hovered(hovered && app.hover_action);
-    button.paint(ctx, rect);
+    button.paint(ctx, action);
 
     if app.select_mode {
-        let check = Rect::from_xywh(card.right() - 14.0 - 22.0, card.y() + 14.0, 22.0, 22.0);
+        let check = Rect::from_xywh(card.right() - 16.0 - 22.0, card.y() + 16.0, 22.0, 22.0);
         paint_checkbox(ctx, check, selected);
     }
 }
@@ -1416,33 +1530,25 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     let caption = theme.typography.caption;
     let content = app.sheet.content_rect(size, &theme);
     let card = content.deflate(Insets::splat(10.0));
-    // Wyraźne tło panelu szczegółów — w motywie jasnym i ciemnym.
-    ctx.scene
-        .fill_rounded_rect(card, theme.radius.medium, colors.shade.scale_alpha(0.35));
-    ctx.scene
-        .stroke_rounded_rect(card, theme.radius.medium, 1.0, colors.border);
-    let pad = 24.0;
-    let inner = Rect::from_xywh(
-        card.x() + pad,
-        card.y() + 12.0,
-        (card.width() - 2.0 * pad).max(80.0),
-        (card.height() - 24.0).max(40.0),
-    );
-
+    let inner = card.deflate(Insets::symmetric(24.0, 12.0));
     ctx.scene.push_clip(card);
 
-    let tile = Rect::from_xywh(inner.x(), inner.y(), 44.0, 44.0);
-    ctx.scene
-        .fill_rounded_rect(tile, theme.radius.small, colors.accent.scale_alpha(0.16));
-    paint_icon(
-        ctx,
-        source_icon(package.backend),
-        tile.deflate(libluna_core::Insets::symmetric(11.0, 11.0)),
-        colors.accent,
-    );
+    let tile = Rect::from_xywh(inner.x(), inner.y(), 48.0, 48.0);
+    paint_icon_tile(ctx, tile, source_icon(package.backend), colors.accent);
 
-    let info_x = inner.x() + 56.0;
-    let info_w = (inner.right() - info_x).max(50.0);
+    let info_x = inner.x() + 62.0;
+    let pill_label = state_badge(app, package);
+    let pill_w = state_pill_width(ctx, &pill_label);
+    let pill_x = (inner.right() - pill_w).max(info_x + 40.0);
+    paint_state_pill(
+        ctx,
+        pill_x,
+        inner.y() + 14.0,
+        pill_w + 1.0,
+        &pill_label,
+        package_state_color(package, &theme),
+    );
+    let info_w = (pill_x - 10.0 - info_x).max(60.0);
     let source = format!(
         "{} · {}",
         app.repo_name(&package.source),
@@ -1460,7 +1566,7 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     let id = elide(ctx, &package.id, info_w, caption.size, weight::NORMAL);
     ctx.label_left(
         info_x,
-        inner.y() + 34.0,
+        inner.y() + 36.0,
         &id,
         caption.size,
         weight::NORMAL,
@@ -1468,24 +1574,27 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     );
 
     let description = if package.description.is_empty() {
-        tr("No description")
+        app.tr("No description")
     } else {
         package.description.clone()
     };
-    let mut y = inner.y() + 62.0;
-    for line in wrap(
-        ctx,
-        &description,
+    let desc_rect = Rect::from_xywh(
+        inner.x(),
+        inner.y() + 62.0,
         inner.width(),
+        body.line_height * 2.0,
+    );
+    ctx.paragraph(
+        desc_rect,
+        &description,
         body.size,
+        body.line_height,
         weight::NORMAL,
-        4,
-    ) {
-        ctx.label_left(inner.x(), y, &line, body.size, weight::NORMAL, colors.text);
-        y += body.line_height;
-    }
+        colors.text,
+        2,
+    );
 
-    y += 8.0;
+    let mut rows: Vec<(String, String)> = Vec::new();
     let mut version = package.version.clone();
     if let Some(update) = &package.update_version {
         version = if package.installed_version.is_some() {
@@ -1498,72 +1607,86 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
             update.clone()
         };
     }
-    paint_meta(
-        ctx,
-        inner.x(),
-        &mut y,
-        inner.width(),
-        tr("Version").as_str(),
-        &version,
-        caption.size,
-        theme,
-    );
-
+    rows.push((app.tr("Version"), version));
     if let Some(installed) = &package.installed_version {
-        paint_meta(
-            ctx,
-            inner.x(),
-            &mut y,
-            inner.width(),
-            tr("Installed version").as_str(),
-            installed,
-            caption.size,
-            theme,
-        );
+        rows.push((app.tr("Installed version"), installed.clone()));
     }
     if let Some(update) = &package.update_version {
-        paint_meta(
-            ctx,
-            inner.x(),
-            &mut y,
-            inner.width(),
-            tr("Update available").as_str(),
-            update,
-            caption.size,
-            theme,
-        );
+        rows.push((app.tr("Update available"), update.clone()));
     }
-    paint_meta(
-        ctx,
-        inner.x(),
-        &mut y,
-        inner.width(),
-        tr("Source").as_str(),
-        app.repo_name(&package.source),
-        caption.size,
-        theme,
-    );
+    rows.push((app.tr("Source"), app.repo_name(&package.source).to_owned()));
 
-    if app.confirm_remove {
-        let warning = tr("Remove this package?");
-        ctx.label_left(
-            inner.x(),
-            inner.bottom() - 56.0,
-            &warning,
-            body.size,
-            weight::MEDIUM,
-            colors.error,
-        );
+    let footer_top = content.bottom() - 24.0 - theme.metrics.button.height.max(34.0);
+    let mut y = desc_rect.bottom() + 8.0;
+    let row_h = 28.0;
+    let box_h = (rows.len() as f64 * row_h + 8.0).min((footer_top - 10.0 - y).max(0.0));
+    if box_h >= 24.0 {
+        let meta_rect = Rect::from_xywh(inner.x(), y, inner.width(), box_h);
+        ctx.scene
+            .fill_rounded_rect(meta_rect, theme.radius.medium, colors.window_bg);
+        ctx.scene
+            .stroke_rounded_rect(meta_rect, theme.radius.medium, 1.0, colors.border);
+        let visible = ((box_h - 8.0) / row_h).floor().max(1.0) as usize;
+        for (index, (label, value)) in rows.iter().take(visible).enumerate() {
+            let row_cy = meta_rect.y() + 4.0 + row_h * (index as f64 + 0.5);
+            if index > 0 {
+                ctx.scene.fill_rect(
+                    Rect::from_xywh(
+                        meta_rect.x() + 12.0,
+                        meta_rect.y() + 4.0 + row_h * index as f64,
+                        (meta_rect.width() - 24.0).max(0.0),
+                        1.0,
+                    ),
+                    colors.border,
+                );
+            }
+            ctx.label_left(
+                meta_rect.x() + 14.0,
+                row_cy,
+                label,
+                caption.size,
+                weight::NORMAL,
+                colors.dim_text,
+            );
+            let value_w = (meta_rect.width() - 28.0 - 170.0).max(40.0);
+            let value = elide(ctx, value, value_w, body.size, weight::NORMAL);
+            ctx.label_right(
+                meta_rect.right() - 14.0,
+                row_cy,
+                &value,
+                body.size,
+                weight::NORMAL,
+                colors.text,
+            );
+        }
+        y = meta_rect.bottom();
     }
+    let _ = y;
 
     if let Some((primary, secondary)) = detail_button_rects(app, size, &theme, ctx.text) {
-        if app.action_requires_admin() && !app.confirm_remove {
+        let left = secondary.map_or(primary.x(), |rect| rect.x());
+        if app.confirm_remove {
+            let warning = elide(
+                ctx,
+                &app.tr("Remove this package?"),
+                (left - inner.x() - 12.0).max(40.0),
+                body.size,
+                weight::MEDIUM,
+            );
+            ctx.label_left(
+                inner.x(),
+                primary.center().y,
+                &warning,
+                body.size,
+                weight::MEDIUM,
+                colors.error,
+            );
+        } else if app.action_requires_admin() {
             // Wolne miejsce po lewej stronie przycisków — informacja, że polkit
             // poprosi o hasło.
-            let left = secondary.map_or(primary.x(), |rect| rect.x());
             let hint = elide(
                 ctx,
-                &tr("Requires administrator approval (polkit)"),
+                &app.tr("Requires administrator approval (polkit)"),
                 (left - inner.x() - 12.0).max(40.0),
                 caption.size,
                 weight::NORMAL,
@@ -1579,7 +1702,7 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
         }
         let (primary_label, secondary_label) = detail_labels(app);
         let button = Button::new(primary_label.clone())
-            .variant(if primary_label == tr("Remove") {
+            .variant(if primary_label == app.tr("Remove") {
                 ButtonVariant::Destructive
             } else {
                 ButtonVariant::Suggested
@@ -1597,43 +1720,19 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.scene.pop_clip();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_meta(
-    ctx: &mut PaintCtx,
-    x: f64,
-    y: &mut f64,
-    width: f64,
-    label: &str,
-    value: &str,
-    size: f64,
-    theme: Theme,
-) {
-    ctx.label_left(x, *y, label, size, weight::NORMAL, theme.colors.dim_text);
-    let value = elide(ctx, value, (width - 130.0).max(40.0), size, weight::NORMAL);
-    ctx.label_left(
-        x + 130.0,
-        *y,
-        &value,
-        size,
-        weight::NORMAL,
-        theme.colors.text,
-    );
-    *y += size * 1.65;
-}
-
 fn detail_labels(app: &App) -> (String, Option<String>) {
     if app.confirm_remove {
-        return (tr("Remove"), Some(tr("Cancel")));
+        return (app.tr("Remove"), Some(app.tr("Cancel")));
     }
     let Some(package) = app.selected_package() else {
-        return (tr("Close"), None);
+        return (app.tr("Close"), None);
     };
     if package.is_installed() && package.has_update() {
-        (tr("Update"), Some(tr("Remove")))
+        (app.tr("Update"), Some(app.tr("Remove")))
     } else if package.is_installed() {
-        (tr("Remove"), None)
+        (app.tr("Remove"), None)
     } else {
-        (tr("Install"), None)
+        (app.tr("Install"), None)
     }
 }
 
@@ -1641,7 +1740,7 @@ fn detail_button_rects(
     app: &App,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) -> Option<(Rect, Option<Rect>)> {
     app.selected_package()?;
     let content = app
@@ -1672,12 +1771,13 @@ pub fn handle_events(
     events: &[Event],
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) {
     let lay = layout(size, theme, app.sidebar_visible, app.select_mode);
-    app.scroll
-        .set_content_height(items_content_height(app, app.view.len(), &lay));
-    app.scroll.set_offset(app.scroll.offset(), lay.viewport);
+    app.scroll.configure(
+        lay.viewport,
+        items_content_height(app, app.view.len(), &lay),
+    );
 
     // Modalne okna informacyjne (O aplikacji, Konfiguracja, potwierdzenie
     // aktualizacji) oraz okno hasła administratora pochłaniają całe wejście.
@@ -1685,7 +1785,12 @@ pub fn handle_events(
         handle_auth_events(app, events, size, theme, text);
         return;
     }
-    if app.about.is_some() || app.config_info.is_some() || app.confirm_update_all.is_some() {
+    if app.about.is_some()
+        || app.config_info.is_some()
+        || app.confirm_update_all.is_some()
+        || app.rollback.is_some()
+        || app.info.is_some()
+    {
         handle_info_dialog_events(app, events, size, theme, text);
         return;
     }
@@ -1694,6 +1799,13 @@ pub fn handle_events(
         match event {
             Event::PointerMotion { position, .. } => {
                 app.pointer = Some(*position);
+                // Przeciągnięcie rozpoczęte w polu wyszukiwania przesuwa okno.
+                if app.search.take_window_drag(*position, 5.0) {
+                    app.pending.begin_move = true;
+                }
+                if matches!(app.scroll.handle_pointer(event, theme), ScrollDrag::Moved) {
+                    continue;
+                }
                 app.hover_control = HeaderBar::new()
                     .controls(ControlsSide::Right)
                     .control_at(lay.header, theme, *position);
@@ -1729,9 +1841,9 @@ pub fn handle_events(
                 let hover_action = hover
                     .and_then(|index| {
                         let package = app.view.get(index).map(|i| &app.packages[*i])?;
-                        let label = card_label(package);
+                        let label = card_label(app, package);
                         let card = item_rect(app, &lay, index, app.scroll.offset());
-                        Some(card_action_rect(card, theme, text, &label).contains(*position))
+                        Some(item_action_rect(app, card, theme, text, &label).contains(*position))
                     })
                     .unwrap_or(false);
                 app.hover_card = hover;
@@ -1758,20 +1870,29 @@ pub fn handle_events(
                 app.search.set_hover_clear(false);
             }
             Event::PointerButton(button) if button.state == ButtonState::Pressed => {
+                app.search.cancel_drag();
                 match button.button {
                     PointerButton::Left => {
-                        handle_click(app, &lay, size, theme, text, button.position)
+                        if !matches!(
+                            app.scroll.handle_pointer(event, theme),
+                            ScrollDrag::Captured
+                        ) {
+                            handle_click(app, &lay, size, theme, text, button.position);
+                        }
                     }
                     PointerButton::Back => app.go_back(),
                     PointerButton::Forward => app.go_forward(),
                     _ => {}
                 }
             }
+            Event::PointerButton(button) if button.state == ButtonState::Released => {
+                app.search.cancel_drag();
+                app.scroll.handle_pointer(event, theme);
+            }
             Event::Scroll(scroll)
                 if lay.viewport.contains(scroll.position) && !app.sheet.is_open() =>
             {
-                app.scroll
-                    .on_scroll(scroll.dy / SCROLL_UNIT * SCROLL_STEP, lay.viewport);
+                app.scroll.handle_wheel(event);
             }
             Event::Key(key) if key.state == ButtonState::Pressed => {
                 handle_key(app, key, &lay, theme);
@@ -1798,7 +1919,7 @@ fn dialog_dismiss(
     dialog: &AlertDialog,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     point: Point,
 ) -> bool {
     let rects = dialog.rects(size, theme, text);
@@ -1810,7 +1931,7 @@ fn handle_info_dialog_events(
     events: &[Event],
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) {
     for event in events {
         match event {
@@ -1848,18 +1969,40 @@ fn handle_info_dialog_events(
                         None if dismiss => app.config_info = None,
                         None => {}
                     }
-                } else if let Some(dialog) = app.about.as_ref() {
+                } else if let Some(about) = app.about.as_ref() {
+                    let close = about.action_at(size, theme, text, pe.position).is_some()
+                        || dialog_dismiss(about, size, theme, text, pe.position);
+                    if close {
+                        app.about = None;
+                    }
+                } else if app.rollback.is_some() {
+                    let (action, dismiss) = {
+                        let dialog = &app.rollback.as_ref().unwrap().dialog;
+                        (
+                            dialog.action_at(size, theme, text, pe.position),
+                            dialog_dismiss(dialog, size, theme, text, pe.position),
+                        )
+                    };
+                    match action {
+                        Some(0) => app.answer_rollback(true),
+                        Some(_) => app.answer_rollback(false),
+                        None if dismiss => app.answer_rollback(false),
+                        None => {}
+                    }
+                } else if let Some(dialog) = app.info.as_ref() {
                     let close = dialog.action_at(size, theme, text, pe.position).is_some()
                         || dialog_dismiss(dialog, size, theme, text, pe.position);
                     if close {
-                        app.about = None;
+                        app.info = None;
                     }
                 }
             }
             Event::Key(ke) if ke.state == ButtonState::Pressed && ke.keysym == 0xff1b => {
                 app.about = None;
                 app.config_info = None;
+                app.info = None;
                 app.answer_update_all(false);
+                app.answer_rollback(false);
             }
             _ => {}
         }
@@ -1934,7 +2077,7 @@ fn handle_auth_events(
     events: &[Event],
     size: Size,
     theme: &Theme,
-    _text: &TextEngine,
+    _text: &dyn TextLayout,
 ) {
     let lay = auth_layout(size, theme);
     for event in events {
@@ -2013,14 +2156,11 @@ fn paint_auth(app: &App, ctx: &mut PaintCtx, size: Size) {
     let lay = auth_layout(size, &theme);
     ctx.scene
         .fill_rect(Rect::from_size(size), Color::rgba(0.0, 0.0, 0.0, 0.45));
-    ctx.scene
-        .fill_rounded_rect(lay.card, theme.radius.large, theme.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(lay.card, theme.radius.large, 1.0, theme.colors.border);
+    Surface::card().paint(ctx, lay.card);
     ctx.label_left(
         lay.title.x(),
         lay.title.center().y,
-        &tr("Administrator password"),
+        &app.tr("Administrator password"),
         theme.typography.heading.size,
         weight::BOLD,
         theme.colors.text,
@@ -2028,7 +2168,7 @@ fn paint_auth(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.label_left(
         lay.subtitle.x(),
         lay.subtitle.center().y,
-        &tr("Changing packages requires administrator approval"),
+        &app.tr("Changing packages requires administrator approval"),
         theme.typography.caption.size,
         weight::NORMAL,
         theme.colors.dim_text,
@@ -2047,17 +2187,18 @@ fn paint_auth(app: &App, ctx: &mut PaintCtx, size: Size) {
         );
     }
     let label = match &prompt.pending {
-        crate::app::PendingAuth::UpdateAll => tr("Update all"),
-        crate::app::PendingAuth::Action { .. } => tr("Apply changes"),
+        crate::app::PendingAuth::UpdateAll => app.tr("Update all"),
+        crate::app::PendingAuth::Action { .. } => app.tr("Apply changes"),
         crate::app::PendingAuth::InstallMany(packages) => {
-            tr_args("Install all ({n})", &[("n", &packages.len().to_string())])
+            app.tr_args("Install all ({n})", &[("n", &packages.len().to_string())])
         }
+        crate::app::PendingAuth::Rollback { .. } => app.tr("Restore"),
     };
     let pointer = app.pointer;
     let mut submit = Button::new(label).variant(ButtonVariant::Suggested);
     submit.set_hovered(pointer.is_some_and(|p| lay.submit.contains(p)));
     submit.paint(ctx, lay.submit);
-    let mut cancel = Button::new(tr("Cancel"));
+    let mut cancel = Button::new(app.tr("Cancel"));
     cancel.set_hovered(pointer.is_some_and(|p| lay.cancel.contains(p)));
     cancel.paint(ctx, lay.cancel);
 }
@@ -2067,7 +2208,7 @@ fn handle_click(
     lay: &Layout,
     size: Size,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     point: Point,
 ) {
     // Panel szczegółów jest modalny.
@@ -2169,6 +2310,9 @@ fn handle_click(
         if app.search.clear_at(lay.search, theme, point) {
             app.search.clear();
             app.on_query_changed();
+        } else {
+            // Klik bez ruchu ustawia kursor; ruch powyżej progu przesuwa okno.
+            app.search.begin_drag(point);
         }
         return;
     }
@@ -2214,9 +2358,9 @@ fn handle_click(
             let Some(&package_index) = app.view.get(view_index) else {
                 return;
             };
-            let label = card_label(&app.packages[package_index]);
+            let label = card_label(app, &app.packages[package_index]);
             let card = item_rect(app, lay, view_index, app.scroll.offset());
-            if card_action_rect(card, theme, text, &label).contains(point) {
+            if item_action_rect(app, card, theme, text, &label).contains(point) {
                 app.card_action(view_index);
             } else if app.select_mode {
                 app.toggle_selection(view_index);
@@ -2442,6 +2586,7 @@ fn elide(ctx: &PaintCtx, text: &str, max_width: f64, size: f64, weight: u16) -> 
     }
 }
 
+#[allow(dead_code)]
 fn wrap(
     ctx: &PaintCtx,
     text: &str,
@@ -2615,6 +2760,37 @@ mod tests {
     }
 
     #[test]
+    fn dragging_the_search_field_moves_the_window() {
+        use libluna_core::{ButtonState, Event, Modifiers, PointerButton, PointerEvent};
+        let mut app = test_app();
+        let theme = theme();
+        let text = TextEngine::none();
+        let size = Size::new(1120.0, 760.0);
+        let lay = layout(size, &theme, app.sidebar_visible, app.select_mode);
+        app.search_active = true;
+        let start = lay.search.center();
+
+        let press = Event::PointerButton(PointerEvent {
+            position: start,
+            button: PointerButton::Left,
+            state: ButtonState::Pressed,
+            modifiers: Modifiers::NONE,
+        });
+        handle_events(&mut app, &[press], size, &theme, &text);
+        assert!(!app.pending.begin_move, "klik bez ruchu nie przesuwa okna");
+
+        let drag = Event::PointerMotion {
+            position: Point::new(start.x + 12.0, start.y),
+            modifiers: Modifiers::NONE,
+        };
+        handle_events(&mut app, &[drag], size, &theme, &text);
+        assert!(
+            app.pending.begin_move,
+            "przeciągnięcie z pola przesuwa okno"
+        );
+    }
+
+    #[test]
     fn elide_and_wrap_are_safe_without_fonts() {
         let text = TextEngine::none();
         let theme = theme();
@@ -2735,7 +2911,7 @@ mod tests {
         let mut app = test_app();
         app.search.set_text("fire");
         app.on_query_changed();
-        assert_eq!(page_title(&app), tr("Search results"));
+        assert_eq!(page_title(&app), app.tr("Search results"));
         assert_eq!(app.view.len(), 1);
     }
 

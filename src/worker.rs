@@ -8,6 +8,8 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+use libluna_i18n::LunaI18n;
+
 use crate::backends::{self, OpKind, WorkerSettings};
 use crate::config::RepoConfig;
 use crate::model::{BackendKind, RawPackage};
@@ -18,6 +20,8 @@ pub enum ActionKind {
     Remove,
     Update,
     UpdateAll,
+    /// Przywrócenie starszej wersji (rollback).
+    Rollback,
 }
 
 impl ActionKind {
@@ -59,6 +63,13 @@ pub enum Job {
     /// wywołania kończyłyby się błędem „database is locked”.
     Bulk(Vec<BulkAction>),
     UpdateAll(Vec<RepoConfig>),
+    /// Przywrócenie starszej wersji wybranego pakietu.
+    Rollback {
+        repo: RepoConfig,
+        id: String,
+        name: String,
+        operation: backends::Operation,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +111,7 @@ impl Job {
             Job::Catalog(repo) | Job::Status(repo) => Some(repo.id.clone()),
             Job::Describe(repo, _) => Some(repo.id.clone()),
             Job::Action { repo, .. } => Some(repo.id.clone()),
+            Job::Rollback { repo, .. } => Some(repo.id.clone()),
             Job::Bulk(_) | Job::UpdateAll(_) => None,
         }
     }
@@ -159,10 +171,26 @@ impl Job {
                     ActionKind::Remove => OpKind::Remove,
                     ActionKind::Update => OpKind::Update,
                     ActionKind::UpdateAll => OpKind::UpdateAll,
+                    // Rollback ma własną ścieżkę (Job::Rollback).
+                    ActionKind::Rollback => OpKind::Update,
                 };
                 let result = backends::operations(repo, op, id, remote.as_deref())
                     .and_then(|operations| run_operations(settings, &operations));
                 outcome(*kind, name.clone(), result, Some(repo.id.clone()))
+            }
+            Job::Rollback {
+                repo,
+                name,
+                operation,
+                ..
+            } => {
+                let result = run_operations(settings, std::slice::from_ref(operation));
+                outcome(
+                    ActionKind::Rollback,
+                    name.clone(),
+                    result,
+                    Some(repo.id.clone()),
+                )
             }
             Job::Bulk(items) => {
                 let mut outcomes = Vec::with_capacity(items.len());
@@ -172,6 +200,7 @@ impl Job {
                         ActionKind::Remove => OpKind::Remove,
                         ActionKind::Update => OpKind::Update,
                         ActionKind::UpdateAll => OpKind::UpdateAll,
+                        ActionKind::Rollback => OpKind::Update,
                     };
                     let result =
                         backends::operations(&item.repo, op, &item.id, item.remote.as_deref())
@@ -283,6 +312,13 @@ impl Job {
                 detail: Some("wątek backendu został przerwany".to_owned()),
                 source: None,
             }),
+            Job::Rollback { repo, name, .. } => JobResult::ActionDone(ActionOutcome {
+                kind: ActionKind::Rollback,
+                name: name.clone(),
+                success: false,
+                detail: Some("wątek backendu został przerwany".to_owned()),
+                source: Some(repo.id.clone()),
+            }),
             Job::Bulk(items) => JobResult::BulkDone(
                 items
                     .iter()
@@ -349,6 +385,19 @@ impl JobRunner {
             rx,
             settings: WorkerSettings::new(privilege),
         }
+    }
+
+    pub fn with_i18n(privilege: crate::config::Privilege, i18n: &LunaI18n) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            tx,
+            rx,
+            settings: WorkerSettings::with_i18n(privilege, i18n),
+        }
+    }
+
+    pub fn set_i18n(&mut self, i18n: &LunaI18n) {
+        self.settings.set_i18n(i18n);
     }
 
     pub fn spawn(&self, job: Job) {
