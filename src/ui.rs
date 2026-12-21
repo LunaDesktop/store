@@ -11,10 +11,11 @@ use libluna_core::style::weight;
 use libluna_core::{
     ButtonState, Color, Event, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
 };
-use libluna_render::{TextLayout, Scene};
+use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
-    clipboard_command, paint_icon, sidebar_icon, AlertDialog, Button, ButtonVariant, ControlsSide,
-    HeaderBar, IconName, PaintCtx, PreferencesGroup, ScrollDrag, Spinner, Surface,
+    clipboard_command, edge_scrollbar_viewport, frosted_bg, paint_icon, paint_panel_edge,
+    paint_panel_shadow, scrollbar_hover_at, sidebar_icon, AlertDialog, Button, ButtonVariant,
+    ControlsSide, HeaderBar, IconName, PaintCtx, PreferencesGroup, ScrollDrag, Spinner, Surface,
     TextClipboardCommand, ViewMode, WindowControl,
 };
 
@@ -312,7 +313,13 @@ fn list_action_rect(row: Rect, theme: &Theme, text: &dyn TextLayout, label: &str
 }
 
 /// Przycisk akcji karty/wiersza — wspólny dla rysowania i trafień.
-fn item_action_rect(app: &App, card: Rect, theme: &Theme, text: &dyn TextLayout, label: &str) -> Rect {
+fn item_action_rect(
+    app: &App,
+    card: Rect,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    label: &str,
+) -> Rect {
     match app.view_mode {
         ViewMode::Grid => card_action_rect(card, theme, text, label),
         ViewMode::List => list_action_rect(card, theme, text, label),
@@ -670,7 +677,16 @@ fn paint_item_surface(
     theme: &Theme,
 ) {
     let colors = theme.colors;
-    ctx.scene.fill_rounded_rect(rect, radius, colors.card_bg);
+    let glass = libluna_widgets::glass::enabled(theme);
+    if glass {
+        paint_panel_shadow(ctx, rect, radius);
+    }
+    let fill = if glass {
+        frosted_bg(theme, colors.card_bg)
+    } else {
+        colors.card_bg
+    };
+    ctx.scene.fill_rounded_rect(rect, radius, fill);
     if selected {
         ctx.scene
             .fill_rounded_rect(rect, radius, colors.accent.scale_alpha(0.08));
@@ -686,6 +702,9 @@ fn paint_item_surface(
         (1.0, colors.border)
     };
     ctx.scene.stroke_rounded_rect(rect, radius, width, border);
+    if glass {
+        paint_panel_edge(ctx, rect, radius);
+    }
 }
 
 /// Etykieta przycisku zbiorczego z liczbą pakietów do zrobienia.
@@ -859,14 +878,19 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
     if vp.height() <= 0.0 || vp.width() <= 0.0 {
         return;
     }
-    let header = PreferencesGroup::new("").header_height(&theme);
+    let header = theme.metrics.group.header;
     let gap = theme.metrics.group.gap;
     let mut y = vp.y();
     ctx.scene.push_clip(vp);
 
     // 1. Bieżąca operacja w tle.
     let operation = PreferencesGroup::new(app.tr("Background updates"));
-    let card = Rect::from_xywh(vp.x(), y, vp.width(), header + 64.0);
+    let card = Rect::from_xywh(
+        vp.x(),
+        y,
+        vp.width(),
+        operation.header_height(&theme) + 64.0,
+    );
     let content = operation.paint(ctx, card);
     let cy = content.center().y;
     if let Some(working) = &app.working {
@@ -946,7 +970,7 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         vp.x(),
         y,
         vp.width(),
-        header + 8.0 + shown_repos as f64 * row_h,
+        sources.header_height(&theme) + 8.0 + shown_repos as f64 * row_h,
     );
     let content = sources.paint(ctx, card);
     if app.repos.is_empty() {
@@ -1025,7 +1049,7 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         vp.x(),
         y,
         vp.width(),
-        header + 8.0 + shown_ops as f64 * op_row_h,
+        operations.header_height(&theme) + 8.0 + shown_ops as f64 * op_row_h,
     );
     let content = operations.paint(ctx, card);
     if records.is_empty() {
@@ -1094,8 +1118,13 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         let content = log.paint(ctx, card);
         let log_area = content.deflate(Insets::symmetric(12.0, 10.0));
         if log_area.height() > 20.0 && log_area.width() > 20.0 {
+            let inset = if libluna_widgets::glass::enabled(&theme) {
+                colors.view_bg
+            } else {
+                colors.window_bg
+            };
             ctx.scene
-                .fill_rounded_rect(log_area, theme.radius.medium, colors.window_bg);
+                .fill_rounded_rect(log_area, theme.radius.medium, inset);
             ctx.scene
                 .stroke_rounded_rect(log_area, theme.radius.medium, 1.0, colors.border);
             if app.op_log.is_empty() {
@@ -1218,7 +1247,10 @@ fn paint_grid(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         }
     }
     ctx.scene.pop_clip();
-    scroll.paint_scrollbar(ctx, lay.viewport);
+    scroll.paint_scrollbar(
+        ctx,
+        edge_scrollbar_viewport(lay.viewport, lay.content, &theme),
+    );
 }
 
 fn paint_list(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
@@ -1247,7 +1279,10 @@ fn paint_list(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         );
     }
     ctx.scene.pop_clip();
-    scroll.paint_scrollbar(ctx, lay.viewport);
+    scroll.paint_scrollbar(
+        ctx,
+        edge_scrollbar_viewport(lay.viewport, lay.content, &theme),
+    );
 }
 
 fn paint_list_row(
@@ -1622,8 +1657,13 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     let box_h = (rows.len() as f64 * row_h + 8.0).min((footer_top - 10.0 - y).max(0.0));
     if box_h >= 24.0 {
         let meta_rect = Rect::from_xywh(inner.x(), y, inner.width(), box_h);
+        let inset = if libluna_widgets::glass::enabled(&theme) {
+            colors.view_bg
+        } else {
+            colors.window_bg
+        };
         ctx.scene
-            .fill_rounded_rect(meta_rect, theme.radius.medium, colors.window_bg);
+            .fill_rounded_rect(meta_rect, theme.radius.medium, inset);
         ctx.scene
             .stroke_rounded_rect(meta_rect, theme.radius.medium, 1.0, colors.border);
         let visible = ((box_h - 8.0) / row_h).floor().max(1.0) as usize;
@@ -1774,10 +1814,9 @@ pub fn handle_events(
     text: &dyn TextLayout,
 ) {
     let lay = layout(size, theme, app.sidebar_visible, app.select_mode);
-    app.scroll.configure(
-        lay.viewport,
-        items_content_height(app, app.view.len(), &lay),
-    );
+    let scroll_vp = edge_scrollbar_viewport(lay.viewport, lay.content, theme);
+    app.scroll
+        .configure(scroll_vp, items_content_height(app, app.view.len(), &lay));
 
     // Modalne okna informacyjne (O aplikacji, Konfiguracja, potwierdzenie
     // aktualizacji) oraz okno hasła administratora pochłaniają całe wejście.
@@ -1799,6 +1838,8 @@ pub fn handle_events(
         match event {
             Event::PointerMotion { position, .. } => {
                 app.pointer = Some(*position);
+                app.scroll
+                    .set_hovered(scrollbar_hover_at(scroll_vp, *position, theme));
                 // Przeciągnięcie rozpoczęte w polu wyszukiwania przesuwa okno.
                 if app.search.take_window_drag(*position, 5.0) {
                     app.pending.begin_move = true;
@@ -1851,6 +1892,7 @@ pub fn handle_events(
             }
             Event::PointerLeave => {
                 app.pointer = None;
+                app.scroll.set_hovered(false);
                 app.hover_control = None;
                 app.hover_card = None;
                 app.hover_action = false;
@@ -1890,7 +1932,7 @@ pub fn handle_events(
                 app.scroll.handle_pointer(event, theme);
             }
             Event::Scroll(scroll)
-                if lay.viewport.contains(scroll.position) && !app.sheet.is_open() =>
+                if scroll_vp.contains(scroll.position) && !app.sheet.is_open() =>
             {
                 app.scroll.handle_wheel(event);
             }
@@ -3177,8 +3219,22 @@ mod tests {
             renderer.data()[i..i + 4].to_vec()
         };
         let lay = layout(size, &theme, app.sidebar_visible, app.select_mode);
+        // Karta „Ostatnie operacje” (poniżej karty operacji w tle i źródeł).
+        let header = theme.metrics.group.header;
+        let gap = theme.metrics.group.gap;
+        let row_h = 44.0;
+        let op_row_h = 40.0;
+        let shown_repos = app.repos.len().min(5).max(1);
+        let shown_ops = app.op_history.len().min(4).max(1);
+        let ops_top = lay.viewport.y()
+            + (header + 64.0)
+            + gap
+            + (header + 8.0 + shown_repos as f64 * row_h)
+            + gap;
+        let ops_h = header + 8.0 + shown_ops as f64 * op_row_h;
+        let ops_point = Point::new(lay.viewport.x() + 40.0, ops_top + ops_h * 0.75);
         assert_ne!(
-            px(lay.viewport.center()),
+            px(ops_point),
             px(Point::new(5.0, 5.0)),
             "strona Status powinna rysować kartę operacji"
         );

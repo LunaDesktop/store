@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
 
-use libluna_core::{Accent, Size, ThemePreference};
+use libluna_core::{Accent, Rect, Size, ThemePreference};
 use libluna_render::{Scene, SoftwareRenderer, TextEngine};
 use libluna_widgets::ViewMode;
 use luna_store::app::{App, Page};
@@ -106,7 +106,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         ThemePreference::Light
     };
-    let theme = preference.resolve(false, Accent::Blue);
+    let mut theme = preference.resolve(false, Accent::Blue);
+    if let Ok(id) = std::env::var("LUNA_PREVIEW_STYLE") {
+        if let Some(patch) = libluna_core::theme_file::load(&id) {
+            patch.apply(&mut theme);
+        }
+    }
 
     let mut app = App::with_i18n(StoreConfig::default(), i18n);
     let repos = app
@@ -161,6 +166,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let text = TextEngine::system();
     let mut scene = Scene::new();
     ui::paint(&app, &mut scene, size, &theme, &text);
+    if theme.glass > 0.01 {
+        scene.apply_glass_backdrop(Rect::from_size(size), &theme);
+    }
 
     let mut renderer = SoftwareRenderer::new(1120, 760);
     renderer.draw(&scene, 1.0, theme.colors.window_bg);
