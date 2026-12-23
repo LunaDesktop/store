@@ -25,6 +25,7 @@ pub mod notify;
 pub mod oplog;
 pub mod rollback;
 pub mod ui;
+pub mod updater;
 pub mod worker;
 
 pub use app::run;

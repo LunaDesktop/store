@@ -2686,6 +2686,7 @@ mod tests {
         let source = format!("ui-{}", std::process::id());
         let cfg = StoreConfig {
             refresh_minutes: 60,
+            metadata_refresh_hours: 24,
             privilege: Privilege::None,
             featured: vec!["firefox".into()],
             repos: vec![RepoConfig {
@@ -2741,6 +2742,7 @@ mod tests {
 
         let mut empty = App::from_config(StoreConfig {
             refresh_minutes: 60,
+            metadata_refresh_hours: 24,
             privilege: Privilege::None,
             featured: Vec::new(),
             repos: Vec::new(),

@@ -30,6 +30,10 @@ fn notified_path() -> Option<PathBuf> {
     cache_dir().map(|dir| dir.join("notified-updates"))
 }
 
+fn metadata_stamp_path() -> Option<PathBuf> {
+    cache_dir().map(|dir| dir.join("metadata-refresh.stamp"))
+}
+
 /// Liczba aktualizacji, o których powiadomiliśmy w poprzednich uruchomieniach.
 ///
 /// Dzięki temu ponowne otwarcie Sklepu nie powtarza tego samego powiadomienia.
@@ -47,7 +51,46 @@ pub fn save_notified_updates(count: usize) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, count.to_string());
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, count.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// Czy minęło już `hours` od ostatniego odświeżenia metadanych repozytoriów.
+/// `hours == 0` wyłącza odświeżanie.
+pub fn metadata_refresh_due(hours: u64) -> bool {
+    if hours == 0 {
+        return false;
+    }
+    let Some(path) = metadata_stamp_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    let Ok(seconds) = text.trim().parse::<u64>() else {
+        return true;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(seconds) >= hours.saturating_mul(3600)
+}
+
+pub fn mark_metadata_refreshed() {
+    let Some(path) = metadata_stamp_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(path, now.to_string());
 }
 
 fn safe_name(source: &str) -> String {

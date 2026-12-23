@@ -106,6 +106,8 @@ impl RepoConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreConfig {
     pub refresh_minutes: u64,
+    /// Co ile godzin daemon może odświeżyć metadane repozytoriów (0 = wyłączone).
+    pub metadata_refresh_hours: u64,
     pub privilege: Privilege,
     /// Tokeny polecanych aplikacji (kolejność = kolejność na stronie „Odkrywaj”).
     pub featured: Vec<String>,
@@ -172,6 +174,7 @@ impl StoreConfig {
     pub fn parse(src: &str) -> Self {
         let mut config = Self {
             refresh_minutes: 60,
+            metadata_refresh_hours: 24,
             privilege: Privilege::Auto,
             featured: Vec::new(),
             repos: Vec::new(),
@@ -208,6 +211,11 @@ impl StoreConfig {
                     "refresh_minutes" | "refresh" => {
                         if let Ok(minutes) = value.parse::<u64>() {
                             config.refresh_minutes = minutes.max(1);
+                        }
+                    }
+                    "metadata_refresh_hours" | "metadata_refresh" => {
+                        if let Ok(hours) = value.parse::<u64>() {
+                            config.metadata_refresh_hours = hours;
                         }
                     }
                     "privilege" => config.privilege = Privilege::parse(value),
@@ -423,6 +431,7 @@ update_all_cmd = pkexec own upgrade
     fn parses_store_and_repositories() {
         let config = StoreConfig::parse(SAMPLE);
         assert_eq!(config.refresh_minutes, 15);
+        assert_eq!(config.metadata_refresh_hours, 24);
         assert_eq!(config.privilege, Privilege::Pkexec);
         assert_eq!(config.featured, vec!["firefox", "gimp", "vlc"]);
         assert_eq!(config.repos.len(), 2);

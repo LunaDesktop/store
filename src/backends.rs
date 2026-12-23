@@ -1228,6 +1228,23 @@ pub fn operations(
     Ok(ops)
 }
 
+/// Polecenie odświeżenia metadanych repozytoriów (wymaga uprawnień).
+///
+/// Dokładnie te warianty są dopuszczone bez pytania przez regułę polkit
+/// `49-luna-store.rules`; nie dodawaj tutaj dodatkowych opcji.
+pub fn metadata_refresh_command(repo: &RepoConfig) -> Option<Operation> {
+    match repo.backend {
+        BackendKind::Pacman => Some(op("pacman", &["-Sy"], true)),
+        BackendKind::Pag => Some(op("pag", &["sync"], true)),
+        BackendKind::Apt => Some(op("apt-get", &["update"], true)),
+        BackendKind::Dnf => Some(op("dnf", &["makecache"], true)),
+        BackendKind::Emerge => Some(op("emerge", &["--sync"], true)),
+        // Flatpak odświeża appstream przy własnych operacjach; `custom` nie ma
+        // zdefiniowanego polecenia odświeżania metadanych.
+        BackendKind::Flatpak | BackendKind::Custom => None,
+    }
+}
+
 fn op(program: &str, args: &[&str], privileged: bool) -> Operation {
     Operation {
         program: program.to_owned(),

@@ -24,6 +24,7 @@ use crate::cache;
 use crate::config::{Privilege, RepoConfig, StoreConfig};
 use crate::model::{compare_versions, package_key, BackendKind, Package, RawPackage};
 use crate::rollback::{self, Candidate};
+use crate::updater;
 use crate::worker::{ActionKind, BulkAction, Job, JobResult, JobRunner};
 
 /// Strona główna lub jedno źródło pakietów.
@@ -192,6 +193,10 @@ pub struct App {
     pub op_history: Vec<OpRecord>,
     /// Liczba aktualizacji, o których już powiadomiliśmy (żeby nie spamować).
     notified_updates: usize,
+    /// Czas modyfikacji `updates-state.json` ostatnio widziany przez Sklep.
+    daemon_state_mtime: Option<SystemTime>,
+    /// Kiedy ostatnio sprawdzono, czy daemon zapisał nowszy stan.
+    daemon_check_at: Instant,
     /// Ogon dziennika operacji (odświeżany w `tick`).
     pub op_log: Vec<String>,
     log_read_at: Instant,
@@ -311,6 +316,8 @@ impl App {
             last_auth: None,
             op_history: Vec::new(),
             notified_updates: cache::load_notified_updates(),
+            daemon_state_mtime: updater::state_mtime(),
+            daemon_check_at: Instant::now(),
             op_log: Vec::new(),
             log_read_at: Instant::now() - Duration::from_secs(10),
             last_sync: Instant::now(),
@@ -348,6 +355,9 @@ impl App {
             index: HashMap::new(),
             runner,
         };
+        // Najpierw wczytaj ostatni wynik daemona (jeśli jest) — katalogi z cache
+        // i licznik aktualizacji będą gotowe, zanim odpowiedzą menedżery pakietów.
+        app.seed_daemon_updates();
         let sources: Vec<String> = app.repos.iter().map(|repo| repo.cfg.id.clone()).collect();
         for source in sources {
             app.rebuild_source_packages(&source);
@@ -355,6 +365,60 @@ impl App {
         app.rebuild_nav();
         app.sync_view();
         app
+    }
+
+    /// Wczytuje aktualizacje z pliku stanu daemona bez odpytywania menedżerów.
+    fn seed_daemon_updates(&mut self) {
+        let Some(state) = updater::load_state() else {
+            return;
+        };
+        self.apply_daemon_state(&state, false);
+    }
+
+    /// Nakłada wynik `luna-store-update` na stan Sklepu.
+    ///
+    /// Zwraca `true`, gdy coś się zmieniło. `rebuild` przebudowuje listy
+    /// pakietów i nawigację (używane przy synchronizacji na żywo w `tick`).
+    fn apply_daemon_state(&mut self, state: &updater::UpdateState, rebuild: bool) -> bool {
+        let mut changed = false;
+        for source in &state.sources {
+            if source.error.is_some() {
+                continue;
+            }
+            if !self.repos.iter().any(|repo| repo.cfg.id == source.id) {
+                continue;
+            }
+            let map: HashMap<String, String> = source.updates.iter().cloned().collect();
+            if self.updates.get(&source.id) == Some(&map) {
+                continue;
+            }
+            self.updates.insert(source.id.clone(), map);
+            changed = true;
+            if rebuild {
+                self.rebuild_source_packages(&source.id);
+            }
+        }
+        if changed {
+            self.data_version = self.data_version.wrapping_add(1);
+            self.dirty = true;
+            if rebuild {
+                self.rebuild_nav();
+            }
+        }
+        changed
+    }
+
+    /// Sprawdza, czy daemon zapisał nowszy stan aktualizacji (max co 5 s w `tick`).
+    fn sync_daemon_state(&mut self) {
+        let mtime = updater::state_mtime();
+        if mtime == self.daemon_state_mtime {
+            return;
+        }
+        self.daemon_state_mtime = mtime;
+        let Some(state) = updater::load_state() else {
+            return;
+        };
+        self.apply_daemon_state(&state, true);
     }
 
     /// Tłumaczy klucz w instancji i18n tej aplikacji.
@@ -1515,12 +1579,17 @@ impl App {
             }
         }
         // Powiadamiaj tylko przy wzroście liczby aktualizacji — bez powtarzania
-        // tego samego komunikatu przy każdym odświeżeniu.
+        // tego samego komunikatu przy każdym odświeżeniu. Licznik jest wspólny
+        // z daemonem `luna-store-update` (plik `notified-updates`).
         let updates = self.update_count();
-        if updates > self.notified_updates {
+        let stored = cache::load_notified_updates();
+        let previous = stored.max(self.notified_updates);
+        if updates > previous {
             crate::notify::updates_available(&self.i18n.borrow(), updates);
         }
-        if updates != self.notified_updates {
+        // W trakcie wczytywania części źródeł nie obniżaj licznika — inaczej
+        // chwilowy stan „0” wywołałby ponowne powiadomienie po dojściu reszty.
+        if updates != stored && (updates > stored || self.loading.is_empty()) {
             cache::save_notified_updates(updates);
         }
         self.notified_updates = updates;
@@ -1556,6 +1625,10 @@ impl App {
                 self.toast.set_open_animated(false);
                 self.toast_until = None;
             }
+        }
+        if self.daemon_check_at.elapsed() >= Duration::from_secs(5) {
+            self.daemon_check_at = Instant::now();
+            self.sync_daemon_state();
         }
         if self.auto_sync_due() {
             self.auto_sync();
@@ -2180,6 +2253,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .initial_size(1120, 760)
         .settings(settings)
         .system_dark(system_dark)
+        .middle_click_paste(true)
         // Esc zamyka panel szczegółów, a nie cały sklep.
         .escape_to_exit(false);
 
@@ -2252,6 +2326,7 @@ mod tests {
     fn config(repos: Vec<RepoConfig>) -> StoreConfig {
         StoreConfig {
             refresh_minutes: 60,
+            metadata_refresh_hours: 24,
             privilege: Privilege::None,
             featured: vec!["firefox".into()],
             repos,
@@ -2608,6 +2683,33 @@ mod tests {
         assert!(app.rollback.is_none());
         assert!(app.working.is_none());
         assert!(app.auth.is_none());
+    }
+
+    #[test]
+    fn daemon_update_state_is_merged_into_store() {
+        let mut app = test_app();
+        let source = app.repos[0].cfg.id.clone();
+        let state = updater::UpdateState {
+            checked_at: 1,
+            total: 2,
+            sources: vec![updater::UpdateSource {
+                id: source.clone(),
+                name: "Test".into(),
+                updates: vec![
+                    ("firefox".into(), "131".into()),
+                    ("gimp".into(), "2.13".into()),
+                ],
+                warning: None,
+                error: None,
+            }],
+            errors: Vec::new(),
+        };
+        assert!(app.apply_daemon_state(&state, true));
+        assert_eq!(app.update_count(), 2);
+        let gimp = app.packages.iter().find(|p| p.id == "gimp").unwrap();
+        assert_eq!(gimp.update_version.as_deref(), Some("2.13"));
+        // Ponowne nałożenie tego samego stanu niczego nie zmienia.
+        assert!(!app.apply_daemon_state(&state, true));
     }
 
     #[test]

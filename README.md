@@ -13,6 +13,8 @@ cargo run --bin store-render -- --dark /tmp/luna-store.png
 
 Sources are described by `data/repositories.conf` (copied by the installer to
 `/usr/share/luna/store/`, overridden by `~/.config/luna/store/repositories.conf`).
+The background update checker is `luna-store-update` (systemd user timer
+`luna-store-update.timer`); see `docs/store.md` for cache paths and manual commands.
 Full documentation: [`docs/store.md`](https://github.com/LunaDesktop/monorepo/blob/main/docs/store.md).
 
 Key features:
@@ -38,6 +40,12 @@ Key features:
   checks update statuses for all sources, and refreshes catalogues only
   when the cache is older; new updates trigger a notification, and a manual
   refresh resets the timer,
+- **background update daemon** (`luna-store-update` + `luna-store-update.timer`,
+  systemd user units): runs ~2 minutes after login and then hourly; refreshes stale
+  catalogues, optionally refreshes repository metadata (`metadata_refresh_hours`),
+  writes `$XDG_CACHE_HOME/luna/store/updates-state.json`, notifies about new updates,
+  and synchronizes the state with an open Store; clicking the notification opens
+  the Updates page (`luna-page=updates`),
 - **system notifications** after installation/update, about available
   updates and about errors; clicking opens the Store or activates its
   existing window (`desktop-entry = eu.luna.Store.desktop`),
