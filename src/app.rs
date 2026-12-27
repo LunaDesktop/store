@@ -34,6 +34,8 @@ pub enum Page {
     All,
     Installed,
     Updates,
+    /// Wtyczki Lua z kategoriami (Widgets, System, Media, …).
+    Plugins,
     /// Podgląd operacji w tle (daemon aktualizacji, dziennik, historia).
     Status,
     Source(String),
@@ -144,6 +146,8 @@ pub struct App {
     pub config: StoreConfig,
     pub repos: Vec<RepoState>,
     pub page: Page,
+    /// Filtr kategorii na stronie „Plugins” (kanoniczna nazwa, np. `Widgets`).
+    pub plugin_category: Option<String>,
     pub nav: NavList,
     pub nav_pages: Vec<Option<Page>>,
     /// Czy pasek boczny jest widoczny (przełącznik w headerbarze).
@@ -283,6 +287,7 @@ impl App {
             config,
             repos,
             page: Page::Featured,
+            plugin_category: None,
             nav: NavList::default(),
             nav_pages: Vec::new(),
             sidebar_visible: true,
@@ -1234,6 +1239,23 @@ impl App {
                 .filter(|(_, package)| package.has_update())
                 .map(|(index, _)| index)
                 .collect(),
+            Page::Plugins => {
+                let wanted = self.plugin_category.as_deref();
+                self.packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, package)| {
+                        self.is_plugin_source(&package.source)
+                            && wanted.is_none_or(|wanted| {
+                                package
+                                    .category
+                                    .as_deref()
+                                    .is_some_and(|category| category.eq_ignore_ascii_case(wanted))
+                            })
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            }
             Page::Status => Vec::new(),
             Page::Source(source) => self
                 .packages
@@ -1271,6 +1293,56 @@ impl App {
         self.view = view;
         self.view_signature = Some(signature);
         self.dirty = false;
+    }
+
+    /// Czy źródło obsługuje wtyczki Lua (`luna-plugin`)?
+    pub fn is_plugin_source(&self, source: &str) -> bool {
+        self.repos
+            .iter()
+            .any(|repo| repo.cfg.id == source && repo.cfg.is_plugins())
+    }
+
+    /// Kategorie wtyczek obecne w katalogu (w kolejności `Widgets`, `System`, …).
+    pub fn plugin_categories(&self) -> Vec<String> {
+        const ORDER: [&str; 6] = [
+            "Widgets",
+            "System",
+            "Media",
+            "Productivity",
+            "Development",
+            "Other",
+        ];
+        let mut found: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|package| self.is_plugin_source(&package.source))
+            .filter_map(|package| package.category.clone())
+            .filter(|category| !category.is_empty())
+            .collect();
+        found.sort_by(|a, b| {
+            let rank = |value: &str| {
+                ORDER
+                    .iter()
+                    .position(|known| known.eq_ignore_ascii_case(value))
+                    .unwrap_or(ORDER.len())
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+        });
+        found.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        found
+    }
+
+    /// Ustawia filtr kategorii na stronie „Plugins” (`None` = wszystkie).
+    pub fn set_plugin_category(&mut self, category: Option<String>) {
+        if self.plugin_category == category {
+            return;
+        }
+        self.plugin_category = category;
+        self.dirty = true;
+        self.scroll = ScrollArea::new();
+        self.sync_view();
     }
 
     fn featured_view(&self) -> Vec<usize> {
@@ -1910,6 +1982,7 @@ impl App {
         for (label, icon, page) in [
             (self.tr("Featured"), IconName::Star, Page::Featured),
             (self.tr("All apps"), IconName::Store, Page::All),
+            (self.tr("Plugins"), IconName::Archive, Page::Plugins),
             (self.tr("Installed"), IconName::Check, Page::Installed),
             (updates_label, IconName::Clock, Page::Updates),
             (self.tr("Status"), IconName::Info, Page::Status),
@@ -1919,11 +1992,15 @@ impl App {
             pages.push(Some(page));
         }
 
-        if !self.repos.is_empty() {
+        if self.repos.iter().any(|repo| !repo.cfg.is_plugins()) {
             entries.push(NavEntry::Section(self.tr("Sources")));
             icons.push(None);
             pages.push(None);
             for repo in &self.repos {
+                // Źródło wtyczek ma własną stronę „Plugins” z kategoriami.
+                if repo.cfg.is_plugins() {
+                    continue;
+                }
                 entries.push(NavEntry::Item(repo.cfg.name.clone()));
                 icons.push(Some(source_icon(repo.cfg.backend)));
                 pages.push(Some(Page::Source(repo.cfg.id.clone())));
@@ -1986,7 +2063,7 @@ impl App {
                         .cloned()
                         .unwrap_or_else(|| item.description.clone());
                     present.insert(item.id.clone());
-                    self.packages.push(Package::new(
+                    let package = Package::new(
                         source.to_owned(),
                         backend,
                         item.remote.clone().or_else(|| remote_default.clone()),
@@ -1996,7 +2073,9 @@ impl App {
                         description,
                         installed.and_then(|map| map.get(&item.id).cloned()),
                         updates.and_then(|map| map.get(&item.id).cloned()),
-                    ));
+                    )
+                    .with_category(item.category.clone());
+                    self.packages.push(package);
                 }
             }
 
@@ -2347,6 +2426,7 @@ mod tests {
                     version: "130".into(),
                     description: "Web browser".into(),
                     remote: None,
+                    category: None,
                 },
                 RawPackage {
                     id: "gimp".into(),
@@ -2354,6 +2434,7 @@ mod tests {
                     version: "2.10".into(),
                     description: "Image editor".into(),
                     remote: None,
+                    category: None,
                 },
             ],
         );
@@ -2710,6 +2791,70 @@ mod tests {
         assert_eq!(gimp.update_version.as_deref(), Some("2.13"));
         // Ponowne nałożenie tego samego stanu niczego nie zmienia.
         assert!(!app.apply_daemon_state(&state, true));
+    }
+
+    #[test]
+    fn plugins_page_filters_packages_by_category() {
+        let overrides = Commands {
+            catalog: Some("luna-plugin catalog".into()),
+            ..Commands::default()
+        };
+        let plugins = RepoConfig {
+            id: "plugins".into(),
+            name: "Plugins".into(),
+            backend: BackendKind::Custom,
+            enabled: Enabled::Yes,
+            remote: None,
+            installation: None,
+            probe: Some("luna-plugin".into()),
+            overrides,
+        };
+        let mut app = App::from_config(config(vec![plugins]));
+        app.raw.insert(
+            "plugins".into(),
+            vec![
+                RawPackage {
+                    id: "weather".into(),
+                    name: "Weather".into(),
+                    version: "1.0.0".into(),
+                    description: "Weather widget".into(),
+                    remote: None,
+                    category: Some("Widgets".into()),
+                },
+                RawPackage {
+                    id: "clock".into(),
+                    name: "Clock".into(),
+                    version: "1.0.0".into(),
+                    description: "Clock widget".into(),
+                    remote: None,
+                    category: Some("System".into()),
+                },
+            ],
+        );
+        app.rebuild_source_packages("plugins");
+        app.rebuild_nav();
+        assert!(app
+            .nav_pages
+            .iter()
+            .flatten()
+            .any(|page| page == &Page::Plugins));
+        assert!(!app
+            .nav_pages
+            .iter()
+            .flatten()
+            .any(|page| matches!(page, Page::Source(id) if id == "plugins")));
+
+        app.go_to(Page::Plugins);
+        assert_eq!(app.page, Page::Plugins);
+        assert_eq!(app.view.len(), 2);
+        assert_eq!(app.plugin_categories(), vec!["Widgets", "System"]);
+
+        app.set_plugin_category(Some("Widgets".into()));
+        assert_eq!(app.view.len(), 1);
+        assert_eq!(app.packages[app.view[0]].id, "weather");
+
+        app.set_plugin_category(None);
+        assert_eq!(app.view.len(), 2);
     }
 
     #[test]

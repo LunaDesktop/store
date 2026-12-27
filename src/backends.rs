@@ -462,6 +462,7 @@ fn dnf_catalog() -> Result<Vec<RawPackage>, String> {
                 version,
                 description: String::new(),
                 remote: None,
+                category: None,
             })
             .collect(),
     )
@@ -510,6 +511,7 @@ fn emerge_catalog() -> Result<Vec<RawPackage>, String> {
                     version,
                     description: String::new(),
                     remote: None,
+                    category: None,
                 });
             }
         }
@@ -981,6 +983,7 @@ fn parse_pag_repo_json(text: &str) -> Result<Vec<RawPackage>, String> {
             version: pag_display(&version, &release),
             description: clean(description),
             remote: None,
+            category: None,
         });
     }
     Ok(out)
@@ -1460,19 +1463,20 @@ fn parse_tsv_catalog(text: &str) -> Vec<RawPackage> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let (id, name, version, description) = if line.contains('\t') {
-            let mut fields = line.splitn(4, '\t').map(str::trim);
+        let (id, name, version, description, category) = if line.contains('\t') {
+            let mut fields = line.splitn(5, '\t').map(str::trim);
             let id = fields.next().unwrap_or("");
             let name = fields.next().unwrap_or("");
             let version = fields.next().unwrap_or("");
             let description = fields.next().unwrap_or("");
-            (id, name, version, description)
+            let category = fields.next().unwrap_or("");
+            (id, name, version, description, category)
         } else {
             let mut fields = line.split_whitespace();
             let id = fields.next().unwrap_or("");
             let name = fields.next().unwrap_or("");
             let version = fields.next().unwrap_or("");
-            (id, name, version, "")
+            (id, name, version, "", "")
         };
         if id.is_empty() {
             continue;
@@ -1482,6 +1486,7 @@ fn parse_tsv_catalog(text: &str) -> Vec<RawPackage> {
             name: clean(if name.is_empty() { id } else { name }),
             version: clean(version),
             description: clean(description),
+            category: (!category.is_empty()).then(|| clean(category)),
             remote: None,
         });
     }
@@ -1501,6 +1506,7 @@ fn parse_pacman_sl(text: &str) -> Vec<RawPackage> {
                 version: clean(version),
                 description: String::new(),
                 remote: None,
+                category: None,
             })
         })
         .collect()
@@ -1550,6 +1556,7 @@ fn parse_apt_search(text: &str) -> Vec<RawPackage> {
                 version: String::new(),
                 description: clean(description),
                 remote: None,
+                category: None,
             })
         })
         .collect()
@@ -1704,6 +1711,7 @@ fn parse_pag_list(text: &str) -> Vec<RawPackage> {
             version: clean(&version),
             description: clean(description),
             remote: None,
+            category: None,
         });
     }
     out
@@ -1739,6 +1747,7 @@ fn parse_flatpak_catalog(text: &str, remote_filter: Option<&str>) -> Vec<RawPack
             version: clean(version),
             description: clean(description),
             remote: (!origin.is_empty()).then(|| clean(origin)),
+            category: None,
         });
     }
     out
@@ -1934,11 +1943,14 @@ mod tests {
 
     #[test]
     fn parses_custom_tsv_formats() {
-        let catalog =
-            parse_tsv_catalog("foo\tFoo\t1.2\tFirst app\nbar\tBar\t2.0\tSecond app, with comma\n");
+        let catalog = parse_tsv_catalog(
+            "foo\tFoo\t1.2\tFirst app\nbar\tBar\t2.0\tSecond app, with comma\tWidgets\n",
+        );
         assert_eq!(catalog.len(), 2);
         assert_eq!(catalog[0].description, "First app");
+        assert_eq!(catalog[0].category, None);
         assert_eq!(catalog[1].id, "bar");
+        assert_eq!(catalog[1].category.as_deref(), Some("Widgets"));
 
         let pairs = parse_tsv_pairs("foo\t1.2\nbar 2.0\n");
         assert_eq!(pairs.len(), 2);

@@ -64,10 +64,22 @@ pub struct Layout {
     pub menu: Rect,
     pub update_all: Rect,
     pub status: Rect,
+    /// Chipy kategorii na stronie „Plugins” (puste, gdy niedostępne).
+    pub chips: Rect,
     pub viewport: Rect,
 }
 
 pub fn layout(size: Size, theme: &Theme, sidebar_visible: bool, select_mode: bool) -> Layout {
+    layout_for(size, theme, sidebar_visible, select_mode, false)
+}
+
+pub fn layout_for(
+    size: Size,
+    theme: &Theme,
+    sidebar_visible: bool,
+    select_mode: bool,
+    show_chips: bool,
+) -> Layout {
     let header = Rect::from_xywh(0.0, 0.0, size.width, theme.metrics.headerbar.height);
     let sidebar_w = if sidebar_visible {
         SIDEBAR_W.min((size.width * 0.34).max(200.0))
@@ -113,6 +125,16 @@ pub fn layout(size: Size, theme: &Theme, sidebar_visible: bool, select_mode: boo
         title.width(),
         selection_h,
     );
+    let chips = if show_chips {
+        Rect::from_xywh(title.x(), status.bottom() + 6.0, title.width(), 30.0)
+    } else {
+        Rect::from_xywh(title.x(), status.bottom() + 6.0, 0.0, 0.0)
+    };
+    let viewport_top = if show_chips {
+        chips.bottom() + 8.0
+    } else {
+        status.bottom() + 6.0
+    };
     let viewport_bottom = if select_mode {
         selection.y() - 8.0
     } else {
@@ -120,9 +142,9 @@ pub fn layout(size: Size, theme: &Theme, sidebar_visible: bool, select_mode: boo
     };
     let viewport = Rect::from_xywh(
         title.x(),
-        status.bottom() + 6.0,
+        viewport_top,
         title.width(),
-        (viewport_bottom - (status.bottom() + 6.0)).max(0.0),
+        (viewport_bottom - viewport_top).max(0.0),
     );
 
     // Pasek tytułu w stylu Luna Files: kontrolki po prawej, treść między nimi.
@@ -205,6 +227,7 @@ pub fn layout(size: Size, theme: &Theme, sidebar_visible: bool, select_mode: boo
         menu,
         update_all,
         status,
+        chips,
         viewport,
     }
 }
@@ -353,6 +376,7 @@ fn page_title(app: &App) -> String {
         Page::All => app.tr("All apps"),
         Page::Installed => app.tr("Installed"),
         Page::Updates => app.tr("Updates"),
+        Page::Plugins => app.tr("Plugins"),
         Page::Status => app.tr("Status"),
         Page::Source(source) => app.repo_name(source).to_owned(),
     }
@@ -374,6 +398,7 @@ fn page_subtitle(app: &App) -> String {
                 format!("{count} {}", app.tr("updates available"))
             }
         }
+        Page::Plugins => format!("{} {}", app.view.len(), app.tr("plugins")),
         Page::Status => app.tr("Background updates and recent operations"),
         Page::Source(source) => {
             let backend = app
@@ -396,6 +421,7 @@ fn page_icon(app: &App) -> libluna_widgets::IconName {
         Page::All => libluna_widgets::IconName::Store,
         Page::Installed => libluna_widgets::IconName::Check,
         Page::Updates => libluna_widgets::IconName::Clock,
+        Page::Plugins => libluna_widgets::IconName::Archive,
         Page::Status => libluna_widgets::IconName::Info,
         Page::Source(source) => app
             .repos
@@ -406,8 +432,108 @@ fn page_icon(app: &App) -> libluna_widgets::IconName {
     }
 }
 
+const CHIP_H: f64 = 30.0;
+const CHIP_PAD_X: f64 = 12.0;
+const CHIP_GAP: f64 = 8.0;
+
+fn show_category_chips(app: &App) -> bool {
+    app.page == Page::Plugins && app.search.text().trim().is_empty()
+}
+
+fn category_chips(
+    app: &App,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    area: Rect,
+) -> Vec<(Option<String>, String, Rect)> {
+    let size = theme.typography.caption.size;
+    let mut entries: Vec<(Option<String>, String)> = vec![(None, app.tr("All"))];
+    for category in app.plugin_categories() {
+        let label = app.tr(&category);
+        entries.push((Some(category), label));
+    }
+    let mut out = Vec::new();
+    let mut x = area.x();
+    let h = area.height().min(CHIP_H);
+    let y = area.y() + (area.height() - h) / 2.0;
+    for (category, label) in entries {
+        let text_w = text.measure(&label, size, weight::MEDIUM).width;
+        let width = (text_w + 2.0 * CHIP_PAD_X).max(44.0);
+        if x + width > area.right() + 0.5 {
+            break;
+        }
+        out.push((category, label, Rect::from_xywh(x, y, width, h)));
+        x += width + CHIP_GAP;
+    }
+    out
+}
+
+fn category_chip_at(
+    app: &App,
+    lay: &Layout,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    point: Point,
+) -> Option<Option<String>> {
+    category_chips(app, theme, text, lay.chips)
+        .into_iter()
+        .find(|(_, _, rect)| rect.contains(point))
+        .map(|(category, _, _)| category)
+}
+
+fn paint_category_chips(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
+    if lay.chips.is_empty() {
+        return;
+    }
+    let colors = ctx.theme.colors;
+    let size = ctx.theme.typography.caption.size;
+    let chips = category_chips(app, ctx.theme, ctx.text, lay.chips);
+    ctx.scene.push_clip(lay.chips);
+    for (category, label, rect) in chips {
+        let active = app.plugin_category == category;
+        let hovered = app.pointer.is_some_and(|p| rect.contains(p));
+        let radius = rect.height() / 2.0;
+        if active {
+            ctx.scene.fill_rounded_rect(rect, radius, colors.accent);
+        } else {
+            ctx.scene.fill_rounded_rect(
+                rect,
+                radius,
+                if hovered {
+                    colors.shade
+                } else {
+                    colors.card_bg
+                },
+            );
+            ctx.scene
+                .stroke_rounded_rect(rect, radius, 1.0, colors.border);
+        }
+        let color = if active {
+            colors.accent_fg
+        } else {
+            colors.text
+        };
+        ctx.label_left(
+            rect.x() + CHIP_PAD_X,
+            rect.center().y,
+            &label,
+            size,
+            weight::MEDIUM,
+            color,
+        );
+    }
+    ctx.scene.pop_clip();
+}
+
 pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn TextLayout) {
-    let lay = layout(size, theme, app.sidebar_visible, app.select_mode);
+    let show_chips = show_category_chips(app);
+    let lay = layout_for(
+        size,
+        theme,
+        app.sidebar_visible,
+        app.select_mode,
+        show_chips,
+    );
     let mut ctx = PaintCtx::new(scene, theme, text);
     let colors = theme.colors;
     let caption = theme.typography.caption;
@@ -603,6 +729,10 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
     }
 
     paint_status_line(app, &mut ctx, &lay);
+
+    if show_chips {
+        paint_category_chips(app, &mut ctx, &lay);
+    }
 
     if app.select_mode {
         paint_selection_bar(app, &mut ctx, &lay);
@@ -1813,7 +1943,13 @@ pub fn handle_events(
     theme: &Theme,
     text: &dyn TextLayout,
 ) {
-    let lay = layout(size, theme, app.sidebar_visible, app.select_mode);
+    let lay = layout_for(
+        size,
+        theme,
+        app.sidebar_visible,
+        app.select_mode,
+        show_category_chips(app),
+    );
     let scroll_vp = edge_scrollbar_viewport(lay.viewport, lay.content, theme);
     app.scroll
         .configure(scroll_vp, items_content_height(app, app.view.len(), &lay));
@@ -2389,6 +2525,13 @@ fn handle_click(
         return;
     }
 
+    if !lay.chips.is_empty() && lay.chips.contains(point) {
+        if let Some(category) = category_chip_at(app, &lay, theme, text, point) {
+            app.set_plugin_category(category);
+        }
+        return;
+    }
+
     if lay.viewport.contains(point) {
         if let Some(status) = app.status_page() {
             if status.action_at(lay.viewport, theme, point) {
@@ -2712,6 +2855,7 @@ mod tests {
                     version: "130".into(),
                     description: "Web browser".into(),
                     remote: None,
+                    category: None,
                 },
                 RawPackage {
                     id: "gimp".into(),
@@ -2719,6 +2863,7 @@ mod tests {
                     version: "2.10".into(),
                     description: "Image editor".into(),
                     remote: None,
+                    category: None,
                 },
             ],
         );
@@ -3249,5 +3394,92 @@ mod tests {
         assert!(lay.viewport.width() > 0.0);
         assert!(lay.viewport.height() >= 0.0);
         assert!(grid_cols(lay.viewport.width()) >= 1);
+    }
+
+    #[test]
+    fn plugins_page_shows_category_chips_and_filters() {
+        use libluna_core::{ButtonState, PointerButton, PointerEvent};
+        let overrides = Commands {
+            catalog: Some("luna-plugin catalog".into()),
+            ..Commands::default()
+        };
+        let plugins = RepoConfig {
+            id: "plugins".into(),
+            name: "Plugins".into(),
+            backend: BackendKind::Custom,
+            enabled: Enabled::Yes,
+            remote: None,
+            installation: None,
+            probe: Some("luna-plugin".into()),
+            overrides,
+        };
+        let cfg = StoreConfig {
+            refresh_minutes: 60,
+            metadata_refresh_hours: 24,
+            privilege: Privilege::None,
+            featured: Vec::new(),
+            repos: vec![plugins],
+            path: None,
+            warning: None,
+        };
+        let mut app = App::from_config(cfg);
+        app.raw.insert(
+            "plugins".into(),
+            vec![
+                RawPackage {
+                    id: "weather".into(),
+                    name: "Weather".into(),
+                    version: "1.0.0".into(),
+                    description: "Weather widget".into(),
+                    remote: None,
+                    category: Some("Widgets".into()),
+                },
+                RawPackage {
+                    id: "clock".into(),
+                    name: "Clock".into(),
+                    version: "1.0.0".into(),
+                    description: "Clock widget".into(),
+                    remote: None,
+                    category: Some("System".into()),
+                },
+            ],
+        );
+        app.rebuild_source_packages("plugins");
+        app.rebuild_nav();
+        app.go_to(Page::Plugins);
+
+        let theme = theme();
+        let text = TextEngine::none();
+        let size = Size::new(1120.0, 760.0);
+        let lay = layout_for(size, &theme, app.sidebar_visible, app.select_mode, true);
+        assert!(!lay.chips.is_empty());
+        assert!(lay.viewport.y() >= lay.chips.bottom());
+
+        let mut scene = Scene::new();
+        paint(&app, &mut scene, size, &theme, &text);
+
+        let chips = category_chips(&app, &theme, &text, lay.chips);
+        assert_eq!(chips.len(), 3); // All + Widgets + System
+        let widgets = chips
+            .iter()
+            .find(|(category, _, _)| category.as_deref() == Some("Widgets"))
+            .unwrap()
+            .2
+            .center();
+        handle_events(
+            &mut app,
+            &[Event::PointerButton(PointerEvent {
+                position: widgets,
+                button: PointerButton::Left,
+                state: ButtonState::Pressed,
+                modifiers: Default::default(),
+            })],
+            size,
+            &theme,
+            &text,
+        );
+        assert_eq!(app.plugin_category.as_deref(), Some("Widgets"));
+        assert_eq!(app.view.len(), 1);
+        assert_eq!(app.packages[app.view[0]].id, "weather");
     }
 }

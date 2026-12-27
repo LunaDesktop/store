@@ -86,6 +86,16 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    /// Czy to źródło wtyczek Lua (`luna-plugin`)?
+    pub fn is_plugins(&self) -> bool {
+        self.id == "plugins"
+            || self
+                .overrides
+                .catalog
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("luna-plugin"))
+    }
+
     pub fn is_active(&self) -> bool {
         match self.enabled {
             Enabled::Yes => true,
@@ -161,6 +171,7 @@ impl StoreConfig {
             if config.repos.is_empty() {
                 continue;
             }
+            config.merge_builtin_plugins();
             config.path = Some(path);
             return config;
         }
@@ -168,6 +179,34 @@ impl StoreConfig {
         Self {
             path: write_default_config(),
             ..Self::default()
+        }
+    }
+
+    /// Starsze pliki konfiguracyjne użytkownika nie znają źródła wtyczek.
+    ///
+    /// Dokładamy `Plugins` z wartości wbudowanych, a kategorie z dawnych
+    /// wersji (`plugins-widgets`, …) usuwamy — teraz kategorie są filtrem na
+    /// stronie „Plugins” w sklepie, a nie osobnymi źródłami (dublowałyby pakiety).
+    fn merge_builtin_plugins(&mut self) {
+        const LEGACY: [&str; 6] = [
+            "plugins-widgets",
+            "plugins-system",
+            "plugins-media",
+            "plugins-productivity",
+            "plugins-development",
+            "plugins-other",
+        ];
+        self.repos
+            .retain(|repo| !LEGACY.contains(&repo.id.as_str()));
+        if self.repos.iter().any(|repo| repo.is_plugins()) {
+            return;
+        }
+        if let Some(plugin) = Self::parse(DEFAULT_CONFIG)
+            .repos
+            .into_iter()
+            .find(|repo| repo.is_plugins())
+        {
+            self.repos.push(plugin);
         }
     }
 
@@ -453,6 +492,25 @@ update_all_cmd = pkexec own upgrade
             custom.overrides.install.as_deref(),
             Some("pkexec own install {package}")
         );
+    }
+
+    #[test]
+    fn merges_builtin_plugins_into_old_user_config() {
+        // Stary plik użytkownika: bez źródła pluginów, ale z legacy kategoriami.
+        let old = "[repository.pacman]\nname = Arch\nbackend = pacman\n\
+[repository.plugins-widgets]\nname = Plugins · Widgets\nbackend = custom\n\
+probe = luna-plugin\nenabled = auto\ncatalog_cmd = luna-plugin catalog --category Widgets\n";
+        let mut config = StoreConfig::parse(old);
+        config.merge_builtin_plugins();
+        assert!(!config.repos.iter().any(|r| r.id == "plugins-widgets"));
+        let plugins: Vec<_> = config.repos.iter().filter(|r| r.is_plugins()).collect();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].id, "plugins");
+
+        // Plik już ze źródłem `plugins` nie dostaje duplikatu.
+        let mut existing = StoreConfig::parse(DEFAULT_CONFIG);
+        existing.merge_builtin_plugins();
+        assert_eq!(existing.repos.iter().filter(|r| r.is_plugins()).count(), 1);
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct RawPackage {
     pub description: String,
     /// Repozytorium Flatpaka (np. `flathub`), jeśli backend je zna.
     pub remote: Option<String>,
+    /// Kategoria (np. kategoria wtyczki Lua), jeśli backend ją podaje.
+    pub category: Option<String>,
 }
 
 impl RawPackage {
@@ -89,6 +91,7 @@ impl RawPackage {
             version: version.into(),
             description: String::new(),
             remote: None,
+            category: None,
         }
     }
 
@@ -99,6 +102,11 @@ impl RawPackage {
 
     pub fn remote(mut self, remote: impl Into<String>) -> Self {
         self.remote = Some(remote.into());
+        self
+    }
+
+    pub fn category(mut self, category: impl Into<String>) -> Self {
+        self.category = Some(category.into());
         self
     }
 }
@@ -115,6 +123,8 @@ pub struct Package {
     pub version: String,
     pub installed_version: Option<String>,
     pub update_version: Option<String>,
+    /// Kategoria (np. kategoria wtyczki Lua), jeśli znana.
+    pub category: Option<String>,
     /// Znormalizowany tekst do wyszukiwania (małe litery).
     pub search: String,
     /// Znormalizowana nazwa do sortowania.
@@ -149,11 +159,17 @@ impl Package {
             version,
             installed_version,
             update_version,
+            category: None,
             search: String::new(),
             sort_name: String::new(),
         };
         package.refresh_search();
         package
+    }
+
+    pub fn with_category(mut self, category: Option<String>) -> Self {
+        self.category = category;
+        self
     }
 
     /// Stabilny klucz w obrębie całego sklepu.

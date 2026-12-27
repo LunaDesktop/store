@@ -128,7 +128,7 @@ fn load_from(path: &Path, backend: BackendKind) -> Vec<RawPackage> {
         if line.is_empty() {
             continue;
         }
-        let mut fields = line.splitn(5, '\t');
+        let mut fields = line.splitn(6, '\t');
         let Some(id) = fields.next().filter(|id| !id.is_empty()) else {
             continue;
         };
@@ -136,12 +136,14 @@ fn load_from(path: &Path, backend: BackendKind) -> Vec<RawPackage> {
         let version = fields.next().unwrap_or("");
         let description = fields.next().unwrap_or("");
         let remote = fields.next().filter(|remote| !remote.is_empty());
+        let category = fields.next().filter(|category| !category.is_empty());
         out.push(RawPackage {
             id: id.to_owned(),
             name: if name.is_empty() { id } else { name }.to_owned(),
             version: version.to_owned(),
             description: description.to_owned(),
             remote: remote.map(str::to_owned),
+            category: category.map(str::to_owned),
         });
     }
     out
@@ -174,6 +176,10 @@ fn save_to(path: &Path, backend: BackendKind, packages: &[RawPackage]) -> std::i
         text.push('\t');
         if let Some(remote) = &package.remote {
             text.push_str(&escape(remote));
+        }
+        if let Some(category) = &package.category {
+            text.push('\t');
+            text.push_str(&escape(category));
         }
         text.push('\n');
     }
@@ -256,6 +262,7 @@ mod tests {
                 version: "130.0".into(),
                 description: "Web browser".into(),
                 remote: None,
+                category: None,
             },
             RawPackage {
                 id: "org.gimp.GIMP".into(),
@@ -263,6 +270,7 @@ mod tests {
                 version: "2.10".into(),
                 description: "Image editor".into(),
                 remote: Some("flathub".into()),
+                category: Some("Widgets".into()),
             },
         ];
         save_to(&path, BackendKind::Pacman, &packages).unwrap();
