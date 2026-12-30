@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::{BackendKind, RawPackage};
 
-const HEADER: &str = "# luna-store catalog v1";
+const HEADER: &str = "# luna-store catalog v2";
 
 pub fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
@@ -128,22 +128,32 @@ fn load_from(path: &Path, backend: BackendKind) -> Vec<RawPackage> {
         if line.is_empty() {
             continue;
         }
-        let mut fields = line.splitn(6, '\t');
+        let mut fields = line.splitn(10, '\t');
         let Some(id) = fields.next().filter(|id| !id.is_empty()) else {
             continue;
         };
         let name = fields.next().unwrap_or(id);
         let version = fields.next().unwrap_or("");
         let description = fields.next().unwrap_or("");
-        let remote = fields.next().filter(|remote| !remote.is_empty());
-        let category = fields.next().filter(|category| !category.is_empty());
+        let optional =
+            |value: Option<&str>| value.filter(|value| !value.is_empty()).map(str::to_owned);
+        let remote = optional(fields.next());
+        let category = optional(fields.next());
+        let author = optional(fields.next());
+        let license = optional(fields.next());
+        let homepage = optional(fields.next());
+        let image = optional(fields.next());
         out.push(RawPackage {
             id: id.to_owned(),
             name: if name.is_empty() { id } else { name }.to_owned(),
             version: version.to_owned(),
             description: description.to_owned(),
-            remote: remote.map(str::to_owned),
-            category: category.map(str::to_owned),
+            remote,
+            category,
+            author,
+            license,
+            homepage,
+            image,
         });
     }
     out
@@ -173,13 +183,18 @@ fn save_to(path: &Path, backend: BackendKind, packages: &[RawPackage]) -> std::i
         text.push_str(&escape(&package.version));
         text.push('\t');
         text.push_str(&escape(&package.description));
-        text.push('\t');
-        if let Some(remote) = &package.remote {
-            text.push_str(&escape(remote));
-        }
-        if let Some(category) = &package.category {
+        for value in [
+            package.remote.as_deref(),
+            package.category.as_deref(),
+            package.author.as_deref(),
+            package.license.as_deref(),
+            package.homepage.as_deref(),
+            package.image.as_deref(),
+        ] {
             text.push('\t');
-            text.push_str(&escape(category));
+            if let Some(value) = value {
+                text.push_str(&escape(value));
+            }
         }
         text.push('\n');
     }
@@ -263,6 +278,11 @@ mod tests {
                 description: "Web browser".into(),
                 remote: None,
                 category: None,
+
+                author: None,
+                license: None,
+                homepage: None,
+                image: None,
             },
             RawPackage {
                 id: "org.gimp.GIMP".into(),
@@ -271,6 +291,11 @@ mod tests {
                 description: "Image editor".into(),
                 remote: Some("flathub".into()),
                 category: Some("Widgets".into()),
+
+                author: None,
+                license: None,
+                homepage: None,
+                image: None,
             },
         ];
         save_to(&path, BackendKind::Pacman, &packages).unwrap();

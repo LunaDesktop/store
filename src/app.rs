@@ -2074,7 +2074,13 @@ impl App {
                         installed.and_then(|map| map.get(&item.id).cloned()),
                         updates.and_then(|map| map.get(&item.id).cloned()),
                     )
-                    .with_category(item.category.clone());
+                    .with_category(item.category.clone())
+                    .with_metadata(
+                        item.author.clone(),
+                        item.license.clone(),
+                        item.homepage.clone(),
+                        item.image.clone(),
+                    );
                     self.packages.push(package);
                 }
             }
@@ -2427,6 +2433,11 @@ mod tests {
                     description: "Web browser".into(),
                     remote: None,
                     category: None,
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
                 RawPackage {
                     id: "gimp".into(),
@@ -2435,6 +2446,11 @@ mod tests {
                     description: "Image editor".into(),
                     remote: None,
                     category: None,
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
             ],
         );
@@ -2820,6 +2836,11 @@ mod tests {
                     description: "Weather widget".into(),
                     remote: None,
                     category: Some("Widgets".into()),
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
                 RawPackage {
                     id: "clock".into(),
@@ -2828,6 +2849,11 @@ mod tests {
                     description: "Clock widget".into(),
                     remote: None,
                     category: Some("System".into()),
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
             ],
         );

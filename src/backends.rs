@@ -463,6 +463,11 @@ fn dnf_catalog() -> Result<Vec<RawPackage>, String> {
                 description: String::new(),
                 remote: None,
                 category: None,
+
+                author: None,
+                license: None,
+                homepage: None,
+                image: None,
             })
             .collect(),
     )
@@ -512,6 +517,11 @@ fn emerge_catalog() -> Result<Vec<RawPackage>, String> {
                     description: String::new(),
                     remote: None,
                     category: None,
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 });
             }
         }
@@ -984,6 +994,11 @@ fn parse_pag_repo_json(text: &str) -> Result<Vec<RawPackage>, String> {
             description: clean(description),
             remote: None,
             category: None,
+
+            author: None,
+            license: None,
+            homepage: None,
+            image: None,
         });
     }
     Ok(out)
@@ -1463,31 +1478,51 @@ fn parse_tsv_catalog(text: &str) -> Vec<RawPackage> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let (id, name, version, description, category) = if line.contains('\t') {
-            let mut fields = line.splitn(5, '\t').map(str::trim);
-            let id = fields.next().unwrap_or("");
-            let name = fields.next().unwrap_or("");
-            let version = fields.next().unwrap_or("");
-            let description = fields.next().unwrap_or("");
-            let category = fields.next().unwrap_or("");
-            (id, name, version, description, category)
-        } else {
-            let mut fields = line.split_whitespace();
-            let id = fields.next().unwrap_or("");
-            let name = fields.next().unwrap_or("");
-            let version = fields.next().unwrap_or("");
-            (id, name, version, "", "")
-        };
+        let (id, name, version, description, category, author, license, homepage, image) =
+            if line.contains('\t') {
+                let mut fields = line.split('\t').map(str::trim);
+                let id = fields.next().unwrap_or("");
+                let name = fields.next().unwrap_or("");
+                let version = fields.next().unwrap_or("");
+                let description = fields.next().unwrap_or("");
+                let category = fields.next().unwrap_or("");
+                let author = fields.next().unwrap_or("");
+                let license = fields.next().unwrap_or("");
+                let homepage = fields.next().unwrap_or("");
+                let image = fields.next().unwrap_or("");
+                (
+                    id,
+                    name,
+                    version,
+                    description,
+                    category,
+                    author,
+                    license,
+                    homepage,
+                    image,
+                )
+            } else {
+                let mut fields = line.split_whitespace();
+                let id = fields.next().unwrap_or("");
+                let name = fields.next().unwrap_or("");
+                let version = fields.next().unwrap_or("");
+                (id, name, version, "", "", "", "", "", "")
+            };
         if id.is_empty() {
             continue;
         }
+        let optional = |value: &str| (!value.is_empty()).then(|| clean(value));
         out.push(RawPackage {
             id: clean(id),
             name: clean(if name.is_empty() { id } else { name }),
             version: clean(version),
             description: clean(description),
-            category: (!category.is_empty()).then(|| clean(category)),
+            category: optional(category),
             remote: None,
+            author: optional(author),
+            license: optional(license),
+            homepage: optional(homepage),
+            image: optional(image),
         });
     }
     out
@@ -1507,6 +1542,11 @@ fn parse_pacman_sl(text: &str) -> Vec<RawPackage> {
                 description: String::new(),
                 remote: None,
                 category: None,
+
+                author: None,
+                license: None,
+                homepage: None,
+                image: None,
             })
         })
         .collect()
@@ -1557,6 +1597,11 @@ fn parse_apt_search(text: &str) -> Vec<RawPackage> {
                 description: clean(description),
                 remote: None,
                 category: None,
+
+                author: None,
+                license: None,
+                homepage: None,
+                image: None,
             })
         })
         .collect()
@@ -1712,6 +1757,11 @@ fn parse_pag_list(text: &str) -> Vec<RawPackage> {
             description: clean(description),
             remote: None,
             category: None,
+
+            author: None,
+            license: None,
+            homepage: None,
+            image: None,
         });
     }
     out
@@ -1748,6 +1798,11 @@ fn parse_flatpak_catalog(text: &str, remote_filter: Option<&str>) -> Vec<RawPack
             description: clean(description),
             remote: (!origin.is_empty()).then(|| clean(origin)),
             category: None,
+
+            author: None,
+            license: None,
+            homepage: None,
+            image: None,
         });
     }
     out
@@ -1951,6 +2006,17 @@ mod tests {
         assert_eq!(catalog[0].category, None);
         assert_eq!(catalog[1].id, "bar");
         assert_eq!(catalog[1].category.as_deref(), Some("Widgets"));
+
+        let plugin = parse_tsv_catalog(
+            "weather\tPogoda\t1.3.0\tOpis pogody\tWidgets\tLuna\tGPL-3.0-or-later\thttps://luna.example\thttps://luna.example/i.png\n",
+        );
+        assert_eq!(plugin[0].author.as_deref(), Some("Luna"));
+        assert_eq!(plugin[0].license.as_deref(), Some("GPL-3.0-or-later"));
+        assert_eq!(plugin[0].homepage.as_deref(), Some("https://luna.example"));
+        assert_eq!(
+            plugin[0].image.as_deref(),
+            Some("https://luna.example/i.png")
+        );
 
         let pairs = parse_tsv_pairs("foo\t1.2\nbar 2.0\n");
         assert_eq!(pairs.len(), 2);

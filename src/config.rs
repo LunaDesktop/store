@@ -144,6 +144,12 @@ impl StoreConfig {
             return match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     let mut config = Self::parse(&text);
+                    config.merge_builtin_plugins();
+                    if let Some(plugin) =
+                        config.repos.iter().find(|repo| repo.is_plugins()).cloned()
+                    {
+                        let _ = persist_plugin_commands(&path, &plugin);
+                    }
                     config.path = Some(path);
                     config
                 }
@@ -172,6 +178,9 @@ impl StoreConfig {
                 continue;
             }
             config.merge_builtin_plugins();
+            if let Some(plugin) = config.repos.iter().find(|repo| repo.is_plugins()).cloned() {
+                let _ = persist_plugin_commands(&path, &plugin);
+            }
             config.path = Some(path);
             return config;
         }
@@ -198,16 +207,39 @@ impl StoreConfig {
         ];
         self.repos
             .retain(|repo| !LEGACY.contains(&repo.id.as_str()));
-        if self.repos.iter().any(|repo| repo.is_plugins()) {
-            return;
-        }
-        if let Some(plugin) = Self::parse(DEFAULT_CONFIG)
+        let Some(builtin) = Self::parse(DEFAULT_CONFIG)
             .repos
             .into_iter()
             .find(|repo| repo.is_plugins())
-        {
-            self.repos.push(plugin);
+        else {
+            return;
+        };
+        if let Some(existing) = self.repos.iter_mut().find(|repo| repo.is_plugins()) {
+            // Starsze pliki użytkownika mają źródło `plugins` bez nowszych
+            // poleceń (`update_cmd`, `update_all_cmd`). Dopełniamy tylko puste
+            // pola, nie nadpisując świadomych ustawień użytkownika.
+            merge_missing(&mut existing.overrides.catalog, &builtin.overrides.catalog);
+            merge_missing(
+                &mut existing.overrides.installed,
+                &builtin.overrides.installed,
+            );
+            merge_missing(&mut existing.overrides.updates, &builtin.overrides.updates);
+            merge_missing(&mut existing.overrides.install, &builtin.overrides.install);
+            merge_missing(&mut existing.overrides.remove, &builtin.overrides.remove);
+            merge_missing(&mut existing.overrides.update, &builtin.overrides.update);
+            merge_missing(
+                &mut existing.overrides.update_all,
+                &builtin.overrides.update_all,
+            );
+            if existing.probe.is_none() {
+                existing.probe = builtin.probe;
+            }
+            if existing.backend != BackendKind::Custom {
+                existing.backend = builtin.backend;
+            }
+            return;
         }
+        self.repos.push(builtin);
     }
 
     pub fn parse(src: &str) -> Self {
@@ -383,6 +415,93 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn merge_missing(ours: &mut Option<String>, builtin: &Option<String>) {
+    if ours.is_none() {
+        *ours = builtin.clone();
+    }
+}
+
+/// Dopisuje brakujące polecenia (`update_cmd`, `update_all_cmd`, …) do
+/// sekcji `[repository.plugins]` w pliku użytkownika, zachowując komentarze i
+/// pozostałe wpisy. Dzięki temu aktualizacja Sklepu sama naprawia stary plik.
+fn persist_plugin_commands(path: &Path, plugin: &RepoConfig) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let pairs: [(&str, Option<&str>); 7] = [
+        ("catalog_cmd", plugin.overrides.catalog.as_deref()),
+        ("installed_cmd", plugin.overrides.installed.as_deref()),
+        ("updates_cmd", plugin.overrides.updates.as_deref()),
+        ("install_cmd", plugin.overrides.install.as_deref()),
+        ("remove_cmd", plugin.overrides.remove.as_deref()),
+        ("update_cmd", plugin.overrides.update.as_deref()),
+        ("update_all_cmd", plugin.overrides.update_all.as_deref()),
+    ];
+
+    let mut section_start: Option<usize> = None;
+    let mut section_end = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let name = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if name == "repository.plugins" {
+                section_start = Some(index);
+            } else if let Some(start) = section_start {
+                if index > start {
+                    section_end = index;
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(start) = section_start {
+        let mut present = std::collections::BTreeSet::new();
+        for line in &lines[start + 1..section_end] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some((key, _)) = trimmed.split_once('=') {
+                present.insert(key.trim().to_ascii_lowercase());
+            }
+        }
+        let additions: Vec<String> = pairs
+            .iter()
+            .filter_map(|(key, value)| {
+                let value = (*value)?;
+                (!present.contains(*key)).then(|| format!("{key} = {value}"))
+            })
+            .collect();
+        if additions.is_empty() {
+            return Ok(());
+        }
+        lines.splice(section_end..section_end, additions);
+    } else {
+        if lines.last().is_some_and(|line| !line.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[repository.plugins]".to_owned());
+        lines.push(format!("name = {}", plugin.name));
+        lines.push("backend = custom".to_owned());
+        lines.push(format!(
+            "probe = {}",
+            plugin.probe.as_deref().unwrap_or("luna-plugin")
+        ));
+        lines.push("enabled = auto".to_owned());
+        for (key, value) in pairs {
+            if let Some(value) = value {
+                lines.push(format!("{key} = {value}"));
+            }
+        }
+    }
+
+    let mut output = lines.join("\n");
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+    std::fs::write(path, output)
+}
+
 fn write_default_config() -> Option<PathBuf> {
     let path = user_config_path()?;
     if let Some(parent) = path.parent() {
@@ -511,6 +630,75 @@ probe = luna-plugin\nenabled = auto\ncatalog_cmd = luna-plugin catalog --categor
         let mut existing = StoreConfig::parse(DEFAULT_CONFIG);
         existing.merge_builtin_plugins();
         assert_eq!(existing.repos.iter().filter(|r| r.is_plugins()).count(), 1);
+    }
+
+    #[test]
+    fn fills_missing_plugin_update_commands_in_old_user_config() {
+        let old = "[repository.plugins]\nname = Plugins\nbackend = custom\n\
+probe = luna-plugin\nenabled = auto\ncatalog_cmd = luna-plugin catalog\n\
+installed_cmd = luna-plugin list\nupdates_cmd = luna-plugin updates\n\
+install_cmd = luna-plugin install {package}\nremove_cmd = luna-plugin remove {package}\n";
+        let mut config = StoreConfig::parse(old);
+        config.merge_builtin_plugins();
+        let plugins: Vec<_> = config.repos.iter().filter(|r| r.is_plugins()).collect();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(
+            plugins[0].overrides.update.as_deref(),
+            Some("luna-plugin update {package}")
+        );
+        assert_eq!(
+            plugins[0].overrides.update_all.as_deref(),
+            Some("luna-plugin update")
+        );
+
+        // Własne polecenie użytkownika zostaje nietknięte.
+        let custom = old.replace(
+            "remove_cmd = luna-plugin remove {package}\n",
+            "remove_cmd = luna-plugin remove {package}\nupdate_cmd = my-update {package}\n",
+        );
+        let mut config = StoreConfig::parse(&custom);
+        config.merge_builtin_plugins();
+        let plugin = config.repos.iter().find(|r| r.is_plugins()).unwrap();
+        assert_eq!(
+            plugin.overrides.update.as_deref(),
+            Some("my-update {package}")
+        );
+        assert_eq!(
+            plugin.overrides.update_all.as_deref(),
+            Some("luna-plugin update")
+        );
+    }
+
+    #[test]
+    fn migrates_old_plugin_config_file_automatically() {
+        let dir = std::env::temp_dir().join(format!(
+            "luna-store-repositories-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("repositories.conf");
+        let old = "# komentarz użytkownika\n[repository.plugins]\nname = Plugins\n\
+backend = custom\nprobe = luna-plugin\nenabled = auto\n\
+catalog_cmd = luna-plugin catalog\ninstalled_cmd = luna-plugin list\n\
+updates_cmd = luna-plugin updates\ninstall_cmd = luna-plugin install {package}\n\
+remove_cmd = luna-plugin remove {package}\n";
+        std::fs::write(&path, old).unwrap();
+        let mut config = StoreConfig::parse(old);
+        config.merge_builtin_plugins();
+        let plugin = config.repos.iter().find(|repo| repo.is_plugins()).unwrap();
+        persist_plugin_commands(&path, plugin).unwrap();
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert!(migrated.contains("# komentarz użytkownika"));
+        assert!(migrated.contains("update_cmd = luna-plugin update {package}"));
+        assert!(migrated.contains("update_all_cmd = luna-plugin update"));
+        // Ponowny zapis niczego już nie dopisuje.
+        persist_plugin_commands(&path, plugin).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), migrated);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

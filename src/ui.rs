@@ -1491,11 +1491,7 @@ fn paint_list_row(
         &state_badge(app, package),
         pill_color,
     );
-    let meta = if package.version.is_empty() {
-        app.repo_name(&package.source).to_owned()
-    } else {
-        format!("{} · {}", app.repo_name(&package.source), package.version)
-    };
+    let meta = package_meta_line(app, package);
     let meta_x = text_x + pill_w + 10.0;
     if meta_x < text_right - 10.0 {
         let meta = elide(
@@ -1520,6 +1516,32 @@ fn paint_list_row(
         .enabled(app.working.is_none());
     button.set_hovered(hovered && app.hover_action);
     button.paint(ctx, action);
+}
+
+/// Linia meta pakietu: źródło · wersja · autor · licencja.
+fn package_meta_line(app: &App, package: &Package) -> String {
+    let mut meta = if package.version.is_empty() {
+        app.repo_name(&package.source).to_owned()
+    } else {
+        format!("{} · {}", app.repo_name(&package.source), package.version)
+    };
+    if let Some(author) = package
+        .author
+        .as_deref()
+        .filter(|author| !author.trim().is_empty())
+    {
+        meta.push_str(" · ");
+        meta.push_str(&app.tr_args("By {author}", &[("author", author)]));
+    }
+    if let Some(license) = package
+        .license
+        .as_deref()
+        .filter(|license| !license.trim().is_empty())
+    {
+        meta.push_str(" · ");
+        meta.push_str(license);
+    }
+    meta
 }
 
 /// Krótki opis stanu pakietu do pigułki („Dostępny”, „Zainstalowane”, „Aktualizacja”).
@@ -1623,11 +1645,7 @@ fn paint_card(
         colors.text,
     );
 
-    let mut meta = app.repo_name(&package.source).to_owned();
-    if !package.version.is_empty() {
-        meta.push_str(" · ");
-        meta.push_str(&package.version);
-    }
+    let meta = package_meta_line(app, package);
     let meta = elide(ctx, &meta, text_w, caption.size, weight::NORMAL);
     ctx.label_left(
         text_x,
@@ -1778,6 +1796,34 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
     }
     if let Some(update) = &package.update_version {
         rows.push((app.tr("Update available"), update.clone()));
+    }
+    if let Some(author) = package
+        .author
+        .as_deref()
+        .filter(|author| !author.trim().is_empty())
+    {
+        rows.push((app.tr("Author"), author.to_owned()));
+    }
+    if let Some(license) = package
+        .license
+        .as_deref()
+        .filter(|license| !license.trim().is_empty())
+    {
+        rows.push((app.tr("License"), license.to_owned()));
+    }
+    if let Some(category) = package
+        .category
+        .as_deref()
+        .filter(|category| !category.trim().is_empty())
+    {
+        rows.push((app.tr("Category"), category.to_owned()));
+    }
+    if let Some(homepage) = package
+        .homepage
+        .as_deref()
+        .filter(|homepage| !homepage.trim().is_empty())
+    {
+        rows.push((app.tr("Homepage"), homepage.to_owned()));
     }
     rows.push((app.tr("Source"), app.repo_name(&package.source).to_owned()));
 
@@ -2856,6 +2902,11 @@ mod tests {
                     description: "Web browser".into(),
                     remote: None,
                     category: None,
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
                 RawPackage {
                     id: "gimp".into(),
@@ -2864,6 +2915,11 @@ mod tests {
                     description: "Image editor".into(),
                     remote: None,
                     category: None,
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
             ],
         );
@@ -3433,6 +3489,11 @@ mod tests {
                     description: "Weather widget".into(),
                     remote: None,
                     category: Some("Widgets".into()),
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
                 RawPackage {
                     id: "clock".into(),
@@ -3441,6 +3502,11 @@ mod tests {
                     description: "Clock widget".into(),
                     remote: None,
                     category: Some("System".into()),
+
+                    author: None,
+                    license: None,
+                    homepage: None,
+                    image: None,
                 },
             ],
         );

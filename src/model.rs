@@ -80,6 +80,14 @@ pub struct RawPackage {
     pub remote: Option<String>,
     /// Kategoria (np. kategoria wtyczki Lua), jeśli backend ją podaje.
     pub category: Option<String>,
+    /// Autor (np. z manifestu wtyczki).
+    pub author: Option<String>,
+    /// Licencja (np. `GPL-3.0-or-later`).
+    pub license: Option<String>,
+    /// Strona projektu.
+    pub homepage: Option<String>,
+    /// Obrazek podglądowy (URL).
+    pub image: Option<String>,
 }
 
 impl RawPackage {
@@ -92,6 +100,10 @@ impl RawPackage {
             description: String::new(),
             remote: None,
             category: None,
+            author: None,
+            license: None,
+            homepage: None,
+            image: None,
         }
     }
 
@@ -125,6 +137,14 @@ pub struct Package {
     pub update_version: Option<String>,
     /// Kategoria (np. kategoria wtyczki Lua), jeśli znana.
     pub category: Option<String>,
+    /// Autor (np. z manifestu wtyczki).
+    pub author: Option<String>,
+    /// Licencja (np. `GPL-3.0-or-later`).
+    pub license: Option<String>,
+    /// Strona projektu.
+    pub homepage: Option<String>,
+    /// Obrazek podglądowy (URL).
+    pub image: Option<String>,
     /// Znormalizowany tekst do wyszukiwania (małe litery).
     pub search: String,
     /// Znormalizowana nazwa do sortowania.
@@ -160,6 +180,10 @@ impl Package {
             installed_version,
             update_version,
             category: None,
+            author: None,
+            license: None,
+            homepage: None,
+            image: None,
             search: String::new(),
             sort_name: String::new(),
         };
@@ -169,6 +193,21 @@ impl Package {
 
     pub fn with_category(mut self, category: Option<String>) -> Self {
         self.category = category;
+        self
+    }
+
+    pub fn with_metadata(
+        mut self,
+        author: Option<String>,
+        license: Option<String>,
+        homepage: Option<String>,
+        image: Option<String>,
+    ) -> Self {
+        self.author = author;
+        self.license = license;
+        self.homepage = homepage;
+        self.image = image;
+        self.refresh_search();
         self
     }
 
@@ -188,7 +227,14 @@ impl Package {
     /// Przelicza pola pomocnicze po zmianie nazwy/opisu.
     pub fn refresh_search(&mut self) {
         self.sort_name = self.name.to_lowercase();
-        self.search = format!("{} {} {}", self.id, self.name, self.description).to_lowercase();
+        self.search = format!(
+            "{} {} {} {}",
+            self.id,
+            self.name,
+            self.description,
+            self.author.as_deref().unwrap_or("")
+        )
+        .to_lowercase();
     }
 
     /// Czy pakiet pasuje do jednego z tokenów `featured` z konfiguracji.
