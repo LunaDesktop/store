@@ -9,11 +9,12 @@ use std::time::SystemTime;
 
 use libluna_core::style::weight;
 use libluna_core::{
-    ButtonState, Color, Event, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
+    ButtonState, Color, Event, IconTheme, Insets, KeyEvent, Point, PointerButton, Rect, Size,
+    Theme,
 };
 use libluna_render::{Scene, TextLayout};
 use libluna_widgets::{
-    clipboard_command, edge_scrollbar_viewport, frosted_bg, paint_icon, paint_panel_edge,
+    clipboard_command, edge_scrollbar_viewport, frosted_bg, paint_icon_themed, paint_panel_edge,
     paint_panel_shadow, scrollbar_hover_at, sidebar_icon, AlertDialog, Button, ButtonVariant,
     ControlsSide, HeaderBar, IconName, PaintCtx, PreferencesGroup, ScrollDrag, Spinner, Surface,
     TextClipboardCommand, ViewMode, WindowControl,
@@ -582,7 +583,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
     if back_enabled {
         paint_header_button(&mut ctx, lay.back, app.hover_back, false);
     }
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         libluna_widgets::IconName::ChevronLeft,
         lay.back.deflate(Insets::splat(7.0)),
@@ -591,12 +592,13 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         } else {
             colors.dim_text.scale_alpha(0.45)
         },
+        IconTheme::Monochrome,
     );
     let forward_enabled = app.can_go_forward();
     if forward_enabled {
         paint_header_button(&mut ctx, lay.forward, app.hover_forward, false);
     }
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         libluna_widgets::IconName::ChevronRight,
         lay.forward.deflate(Insets::splat(7.0)),
@@ -605,6 +607,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         } else {
             colors.dim_text.scale_alpha(0.45)
         },
+        IconTheme::Monochrome,
     );
 
     if app.search_active {
@@ -616,7 +619,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         app.hover_search,
         app.search_active,
     );
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         IconName::Search,
         lay.search_toggle.deflate(Insets::splat(6.0)),
@@ -625,6 +628,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         } else {
             colors.text
         },
+        IconTheme::Monochrome,
     );
 
     paint_header_button(&mut ctx, lay.refresh, app.hover_refresh, false);
@@ -633,15 +637,16 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
     } else {
         colors.text
     };
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         IconName::Refresh,
         lay.refresh.deflate(Insets::splat(6.0)),
         refresh_color,
+        IconTheme::Monochrome,
     );
 
     paint_header_button(&mut ctx, lay.select, app.hover_select, app.select_mode);
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         IconName::Check,
         lay.select.deflate(Insets::splat(6.0)),
@@ -650,6 +655,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         } else {
             colors.text
         },
+        IconTheme::Monochrome,
     );
 
     paint_header_button(&mut ctx, lay.view, app.hover_view, false);
@@ -658,15 +664,16 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         libluna_widgets::ViewMode::Grid => libluna_widgets::IconName::Grid,
         libluna_widgets::ViewMode::List => libluna_widgets::IconName::List,
     };
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         view_icon,
         lay.view.deflate(Insets::splat(6.0)),
         colors.text,
+        IconTheme::Monochrome,
     );
 
     paint_header_button(&mut ctx, lay.menu, app.hover_menu, app.menu_open);
-    paint_icon(
+    paint_icon_themed(
         &mut ctx,
         libluna_widgets::IconName::Menu,
         lay.menu.deflate(Insets::splat(6.0)),
@@ -675,6 +682,7 @@ pub fn paint(app: &App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
         } else {
             colors.text
         },
+        IconTheme::Monochrome,
     );
 
     // Tytuł strony — duża kafelkowa ikona + nagłówek w stylu libadwaita.
@@ -794,7 +802,13 @@ fn paint_icon_tile(ctx: &mut PaintCtx, rect: Rect, icon: IconName, color: Color)
     ctx.scene
         .fill_rounded_rect(rect, theme.radius.medium, color.scale_alpha(0.14));
     let inset = (rect.width() * 0.24).max(7.0);
-    paint_icon(ctx, icon, rect.deflate(Insets::splat(inset)), color);
+    paint_icon_themed(
+        ctx,
+        icon,
+        rect.deflate(Insets::splat(inset)),
+        color,
+        IconTheme::Monochrome,
+    );
 }
 
 /// Tło karty/wiersza: karta z delikatnym akcentem po najechaniu i wyraźniejszą ramką.
@@ -867,11 +881,12 @@ fn paint_checkbox(ctx: &mut PaintCtx, rect: Rect, checked: bool) {
     let radius = 5.0;
     if checked {
         ctx.scene.fill_rounded_rect(rect, radius, colors.accent);
-        paint_icon(
+        paint_icon_themed(
             ctx,
             IconName::Check,
             rect.deflate(Insets::splat(4.0)),
             Color::WHITE,
+            IconTheme::Monochrome,
         );
     } else {
         ctx.scene
@@ -1080,7 +1095,7 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         );
     } else {
         let icon_rect = Rect::from_xywh(content.x() + 16.0, cy - 11.0, 22.0, 22.0);
-        paint_icon(ctx, IconName::Check, icon_rect, colors.success);
+        paint_icon_themed(ctx, IconName::Check, icon_rect, colors.success, IconTheme::Monochrome);
         ctx.label_left(
             content.x() + 46.0,
             cy,
@@ -1213,7 +1228,13 @@ fn paint_status_view(app: &App, ctx: &mut PaintCtx, lay: &Layout) {
         let badge = Rect::from_xywh(row.x() + 14.0, row.center().y - 13.0, 26.0, 26.0);
         ctx.scene
             .fill_rounded_rect(badge, theme.radius.pill, color.scale_alpha(0.14));
-        paint_icon(ctx, icon, badge.deflate(Insets::splat(6.0)), color);
+        paint_icon_themed(
+            ctx,
+            icon,
+            badge.deflate(Insets::splat(6.0)),
+            color,
+            IconTheme::Monochrome,
+        );
         let line = operation_line(app, record);
         let line = elide(
             ctx,
@@ -1917,19 +1938,21 @@ fn paint_details(app: &App, ctx: &mut PaintCtx, size: Size) {
             );
         }
         let (primary_label, secondary_label) = detail_labels(app);
-        let button = Button::new(primary_label.clone())
+        let mut button = Button::new(primary_label.clone())
             .variant(if primary_label == app.tr("Remove") {
                 ButtonVariant::Destructive
             } else {
                 ButtonVariant::Suggested
             })
             .enabled(app.working.is_none());
+        button.set_hovered(app.pointer.is_some_and(|p| primary.contains(p)));
         button.paint(ctx, primary);
         if let (Some(rect), Some(label)) = (secondary, secondary_label) {
-            Button::new(label)
+            let mut sec = Button::new(label)
                 .variant(ButtonVariant::Default)
-                .enabled(app.working.is_none())
-                .paint(ctx, rect);
+                .enabled(app.working.is_none());
+            sec.set_hovered(app.pointer.is_some_and(|p| rect.contains(p)));
+            sec.paint(ctx, rect);
         }
     }
 
@@ -2116,7 +2139,12 @@ pub fn handle_events(
             Event::Scroll(scroll)
                 if scroll_vp.contains(scroll.position) && !app.sheet.is_open() =>
             {
-                app.scroll.handle_wheel(event);
+                app.scroll.handle_wheel_smooth(event, theme.reduce_motion);
+            }
+            Event::ScrollStop { position, .. }
+                if scroll_vp.contains(*position) && !app.sheet.is_open() =>
+            {
+                app.scroll.handle_wheel_smooth(event, theme.reduce_motion);
             }
             Event::Key(key) if key.state == ButtonState::Pressed => {
                 handle_key(app, key, &lay, theme);
@@ -2603,7 +2631,7 @@ fn handle_click(
     }
 }
 
-fn handle_key(app: &mut App, key: &KeyEvent, lay: &Layout, _theme: &Theme) {
+fn handle_key(app: &mut App, key: &KeyEvent, lay: &Layout, theme: &Theme) {
     if app.menu_open {
         if key.keysym == 0xff1b {
             app.menu_open = false;
@@ -2724,21 +2752,29 @@ fn handle_key(app: &mut App, key: &KeyEvent, lay: &Layout, _theme: &Theme) {
                 return;
             }
             0xff54 => {
-                app.scroll.on_scroll(SCROLL_STEP, lay.viewport);
+                app.scroll
+                    .on_scroll_smooth(SCROLL_STEP, lay.viewport, theme.reduce_motion);
                 return;
             }
             0xff52 => {
-                app.scroll.on_scroll(-SCROLL_STEP, lay.viewport);
+                app.scroll
+                    .on_scroll_smooth(-SCROLL_STEP, lay.viewport, theme.reduce_motion);
                 return;
             }
             0xff56 => {
-                app.scroll
-                    .on_scroll(lay.viewport.height() * 0.8, lay.viewport);
+                app.scroll.on_scroll_smooth(
+                    lay.viewport.height() * 0.8,
+                    lay.viewport,
+                    theme.reduce_motion,
+                );
                 return;
             }
             0xff55 => {
-                app.scroll
-                    .on_scroll(-lay.viewport.height() * 0.8, lay.viewport);
+                app.scroll.on_scroll_smooth(
+                    -lay.viewport.height() * 0.8,
+                    lay.viewport,
+                    theme.reduce_motion,
+                );
                 return;
             }
             0x61 if key.modifiers.ctrl => {
@@ -2760,18 +2796,26 @@ fn handle_key(app: &mut App, key: &KeyEvent, lay: &Layout, _theme: &Theme) {
 
     match key.keysym {
         0xff54 => {
-            app.scroll.on_scroll(SCROLL_STEP, lay.viewport);
+            app.scroll
+                .on_scroll_smooth(SCROLL_STEP, lay.viewport, theme.reduce_motion);
         }
         0xff52 => {
-            app.scroll.on_scroll(-SCROLL_STEP, lay.viewport);
+            app.scroll
+                .on_scroll_smooth(-SCROLL_STEP, lay.viewport, theme.reduce_motion);
         }
         0xff56 => {
-            app.scroll
-                .on_scroll(lay.viewport.height() * 0.8, lay.viewport);
+            app.scroll.on_scroll_smooth(
+                lay.viewport.height() * 0.8,
+                lay.viewport,
+                theme.reduce_motion,
+            );
         }
         0xff55 => {
-            app.scroll
-                .on_scroll(-lay.viewport.height() * 0.8, lay.viewport);
+            app.scroll.on_scroll_smooth(
+                -lay.viewport.height() * 0.8,
+                lay.viewport,
+                theme.reduce_motion,
+            );
         }
         0xff1b => {}
         _ => {

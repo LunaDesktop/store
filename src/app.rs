@@ -2372,9 +2372,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
         app.apply_pending(frame);
         app.tick(frame.delta_time());
+        let scroll_anim = app.scroll.tick(frame.delta_time());
         crate::ui::paint(&app, frame.scene, frame.size, &frame.theme, frame.text);
 
-        if app.needs_frames() {
+        if scroll_anim {
+            frame.request_frame();
+        } else if app.needs_frames() {
             // Animacje paneli/powiadomień potrzebują płynnych klatek (60 fps),
             // a postęp zadań wystarczy odświeżać rzadziej.
             let delay = if app.sheet.is_animating() || app.toast.is_animating() {
